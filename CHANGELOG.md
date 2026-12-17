@@ -3,6 +3,38 @@
 Stuff worth knowing about, newest first. Dates are when it landed on `main`. The precise
 version of any security claim lives in `INVARIANTS.md`; this file is the human-readable trail.
 
+## 2026-12-17
+
+### builder image: a pinned, offline toolchain for lotek's sidecar builds (issue #87)
+
+New `docker/builder.Dockerfile` publishes `ghcr.io/shyftxero/haru-pack-builder` — a container
+that carries haru-pack and its whole toolchain so lotek's dashboard can build runner binaries
+(`lotek_runner.exe`, a Linux runner) from a sidecar instead of growing its own image with Nim,
+uv and a C cross-compiler. Full reference in `docs/BUILDER-IMAGE.md`.
+
+It builds with the network disabled. `haru build` otherwise makes one fetch even at the
+`default` tier — the per-build `uv` download — so the image seeds the pinned uv assets into a
+`file://` mirror at build time (`docker/seed-uv-mirror.py`) and sets `HARUPACK_UV_BASE` to it.
+The seed is verified against `pins.toml` before it lands and `bundle_uv` re-verifies what it
+reads, so the mirror changes only where the bytes come from, never whether they are trusted
+(INV-SUPPLY-01, INV-SUPPLY-10/11). `default` and `thin` builds then run under
+`docker run --network none`; `thick` is not offered because its Python download is not seeded.
+
+haru-pack's third-party dependencies are installed **with hashes** here
+(`docker/builder-requirements.txt`, a `--generate-hashes` closure, installed via
+`uv pip install --require-hashes`; haru-pack itself is then installed `--no-deps`). This closes
+the unhashed-deps gap lotek's Plague review flagged for an image that handles a signing key
+(INV-SUPPLY-08). The image sets `HARUPACK_CC=system` and bakes `build-essential` + `mingw-w64`
+rather than zig: the native-Linux launcher links system gcc even under `--cc zig` (a bug found
+in lotek#2270), so `system` is the honest provider and gives the Windows cross-cc.
+
+The entrypoint (`docker/builder-entrypoint.py`) is a stable CLI: `--target`, `--mode`, a fixed
+input→output name mapping (windows-x86_64 → `lotek_runner.exe`, linux-x86_64 →
+`lotek_runner.linux-x86_64`), a read-only 0600 signing key at `/signing/key`, and documented
+exit codes (0 ok, 2 usage, 1 build failure). Publish is `.github/workflows/builder-image.yml`
+on a `builder-v*` tag; it records the pushed `@sha256:` digest so lotek pins the digest, not the
+tag.
+
 ## 2026-11-26
 
 ### default uv bumped to 0.13.10 (INV-SUPPLY-01)

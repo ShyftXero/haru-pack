@@ -1,0 +1,89 @@
+name: builder-image
+
+# Build and push the haru-pack BUILDER image (issue #87) to GHCR. lotek's dashboard runs it as
+# a sidecar to build runner binaries. The image is a PIN target: this workflow records the
+# pushed @sha256: digest in the run summary so lotek can pin it (a tag is mutable, a digest
+# is not).
+#
+# Separate from publish.yml on purpose: that one ships the PyPI package on a `v*` tag; this one
+# ships a container on a `builder-v*` tag, so the two never collide.
+on:
+  push:
+    tags: ["builder-v*"]
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Image platforms (arm64 compiles Nim from source and is slow)"
+        default: "linux/amd64"
+        type: choice
+        options:
+          - "linux/amd64"
+          - "linux/amd64,linux/arm64"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/haru-pack-builder
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the version is derived from the HEAD commit's date
+
+      # The git-derived build id (bare YYYYMMDDHHMMSS, UTC — matches src/haru_pack/_version.py)
+      # and the tag. The same value is baked as the image's frozen version + OCI labels.
+      - name: Compute version
+        id: ver
+        run: |
+          set -euo pipefail
+          CT="$(git show -s --format=%ct HEAD)"
+          VERSION="$(date -u -d "@${CT}" +%Y%m%d%H%M%S)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Builder image version: ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-qemu-action@v3      # arm64 cross-build, when selected
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/builder.Dockerfile
+          platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:v${{ steps.ver.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          build-args: |
+            HARU_PACK_VERSION=${{ steps.ver.outputs.version }}
+            GIT_SHA=${{ steps.ver.outputs.sha }}
+
+      # The thing lotek pins. Record it loudly; a tag can move, this cannot.
+      - name: Record digest
+        run: |
+          {
+            echo "## Pushed image"
+            echo ""
+            echo '```'
+            echo "${{ env.IMAGE }}:v${{ steps.ver.outputs.version }}"
+            echo "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
+            echo '```'
+            echo ""
+            echo "lotek pins the **digest** form (\`@sha256:…\`), never the tag."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "DIGEST: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
