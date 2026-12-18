@@ -3,6 +3,79 @@
 Stuff worth knowing about, newest first. Dates are when it landed on `main`. The precise
 version of any security claim lives in `INVARIANTS.md`; this file is the human-readable trail.
 
+## 2026-12-17
+
+### builder image: a pinned, offline toolchain for sidecar builds (issue #87)
+
+New `docker/builder.Dockerfile` publishes `ghcr.io/shyftxero/haru-pack-builder` — a container
+that carries haru-pack and its whole toolchain, so an application can build Windows and Linux
+binaries from a sidecar instead of growing its own image with Nim, uv and a C cross-compiler. Full reference in `docs/BUILDER-IMAGE.md`.
+
+It builds with the network disabled. `haru build` otherwise makes one fetch even at the
+`default` tier — the per-build `uv` download — so the image seeds the pinned uv assets into a
+`file://` mirror at build time (`docker/seed-uv-mirror.py`) and sets `HARUPACK_UV_BASE` to it.
+The seed is verified against `pins.toml` before it lands and `bundle_uv` re-verifies what it
+reads, so the mirror changes only where the bytes come from, never whether they are trusted
+(INV-SUPPLY-01, INV-SUPPLY-10/11). `default` and `thin` builds then run under
+`docker run --network none`; `thick` is not offered because its Python download is not seeded.
+
+haru-pack's third-party dependencies are installed **with hashes** here
+(`docker/builder-requirements.txt`, a `--generate-hashes` closure, installed via
+`uv pip install --require-hashes`; haru-pack itself is then installed `--no-deps`). This closes
+the unhashed-deps gap review flagged for an image that handles a signing key
+(INV-SUPPLY-08). The image sets `HARUPACK_CC=system` and bakes `build-essential` + `mingw-w64`
+rather than zig: the native-Linux launcher links system gcc even under `--cc zig`, so `system` is the honest provider and gives the Windows cross-cc.
+
+The entrypoint (`docker/builder-entrypoint.py`) is a stable CLI: `--target`, `--mode`, a fixed
+input→output name mapping per target (see `docs/BUILDER-IMAGE.md`), a read-only 0600 signing key at `/signing/key`, and documented
+exit codes (0 ok, 2 usage, 1 build failure). Publish is `.github/workflows/builder-image.yml`
+on a `builder-v*` tag; it records the pushed `@sha256:` digest so consumers pin the digest, not
+the tag.
+
+Release order (same commit, same `<build-id>`): push `v<build-id>` first — `publish.yml` ships
+the PyPI package (the one irreversible step) — then `builder-v<build-id>` for the GHCR image,
+then copy the `@sha256:` digest from the builder run summary into the release notes. Full
+runbook in `docs/BUILDER-IMAGE.md` (§Releasing). The publish workflow **pins every third-party
+action to a full commit SHA** (with the version in a trailing comment) and grants `packages:
+write` only on the push job, because it ships an image that handles a signing key — a retagged
+action would be a supply-chain path; `.github/dependabot.yml` keeps the pins current. The
+published image is ~3.08 GB (the `mingw-w64` metapackage is the bulk); the size is left as-is for
+this release and slimming is a documented follow-up.
+
+### builder image hardening (review, PR #88)
+
+- **The build backend is now hashed too.** `docker/builder-build-requirements.txt` pins
+  `hatchling` and its closure with `--generate-hashes`; the image installs it `--require-hashes`
+  and builds haru-pack `--no-build-isolation --no-deps`, so nothing — not even the backend that
+  produces the wheel in an image that holds a signing key — reaches PyPI unhashed during the build.
+- **The entrypoint confines its inputs before it builds.** `--target` is allow-listed to
+  `{windows-x86_64, linux-x86_64}` (exit 2 on anything else, so a traversal target can no longer
+  plant a stray dir in `/out`); `--script` must be a bare filename resolving inside `/in`; a
+  signing key must be readable by the container uid. New `tests/test_builder_entrypoint.py`
+  covers the traversal, `--script ../signing/key` and exit-code cases.
+- **`--mode cert-file` now fails** (exit 2, clear message) instead of exiting 0 with an unsigned
+  PE. This image cannot Authenticode-sign; unsigned is the default, and anyone asking for
+  cert-file gets an error, not a fake signature.
+- **The publish workflow is gated.** `builder-image.yml` now `needs:` CI (`ci.yml`, as
+  `publish.yml` does), refuses any commit not on `origin/main`, and asserts the `builder-v<id>`
+  tag id matches the computed build id — so a tag or dispatch on an unmerged branch cannot push
+  `:v<id>`/`:latest`.
+- **One input gate, no symlink escapes.** The default lookup and `--script` go through a single
+  check: a candidate must resolve to a regular file directly inside `/in`. A symlink pointing
+  outside (at `/signing/key`, say) is refused with exit 2 instead of being packed into the binary.
+  `--in`/`--out` pointing into `/signing` are refused too, and a symlink loop exits 2 instead of a
+  traceback.
+- **No check-then-use race.** The input is opened once with `O_NOFOLLOW`, must be a regular file
+  with a single link, and is copied from that open file into a private 0700 temp dir. haru builds
+  the copy, so swapping the file after the check can't change what gets compiled.
+- **The image name is lowercase** (`ghcr.io/shyftxero/haru-pack-builder`); a mixed-case owner
+  would have made the first publish fail. `:latest` moves only when the tagged commit is the
+  current `main` HEAD.
+- **Docs state every residual supply-chain gap honestly** (the Nim compiler, the unpinned nimble
+  packages and puppy's `webby`/`libcurl` under the still-`proposed` INV-SUPPLY-02, and the
+  unpinned apt versions), and Dependabot now watches the base image digest (`docker` ecosystem).
+  The stale base digest was bumped to the current `debian:12-slim` index.
+
 ## 2026-11-26
 
 ### default uv bumped to 0.13.10 (INV-SUPPLY-01)
@@ -504,9 +577,9 @@ And the image's `chmod -R` sat in its own layer after unpacking zig and the Nim 
 on overlayfs a chmod is a write, so it copied the whole tree up and added ~1.08 GB to the
 image for a permission bit.
 
-### busybody — an alignment pass against lotek's independent implementation
+### busybody — an alignment pass against an independent implementation
 
-haru-pack's busybody was a deliberate reimplementation of lotek's, from lessons learned. This
+haru-pack's busybody was a deliberate reimplementation of a sister project's harness, from lessons learned. This
 brings the two closer together **without extracting a shared library**, and puts a process
 under the cross-project transfer that had been happening by hand.
 
@@ -520,7 +593,7 @@ list is duplicated in two places that already disagree, and `expect` is a list o
 everywhere except on a composed stack, where it is a string describing a negation.
 
 **One word collided and had to be resolved.** Both projects used *divergence* for unrelated
-mechanisms. lotek's is a UI surface disagreeing with an API surface; ours is one case
+mechanisms. The other harness's is a UI surface disagreeing with an API surface; ours is one case
 answering differently across fixtures, and is now **fixture-divergence** in identifiers and in
 prose. Neither keeps the bare word.
 
@@ -554,7 +627,7 @@ names are kept deliberately against the field, and the schema doc says why.
   sixteen children one shared deadline and called whatever missed it `HUNG`, which is a claim
   one process with its own timeout can support and sixteen racing children cannot.
 
-### busybody — what lotek had that we did not
+### busybody — what the other harness had that we did not
 
 - **`report.md` beside `report.txt`**, byte-identical across regenerations so it can be diffed
   and committed without noise. No generation timestamp, every section sorted by an explicit
@@ -604,10 +677,10 @@ under-approximates under a flaky oracle (it inflates, which is the safe directio
   a mechanical rule rather than a judgement.
 - **[`docs/BUSYBODY-TRANSFER.md`](docs/BUSYBODY-TRANSFER.md)**, an append-only log replacing
   the hand-curated prose list, backfilled with 22 rows including the declined ones. Its
-  uncomfortable section: as of today fourteen of the first fifteen rows run lotek→haru, and the
-  return trip is evidenced nowhere in lotek.
+  uncomfortable section: as of today fourteen of the first fifteen rows run from the sister
+  project into haru-pack, and the return trip is evidenced nowhere there.
 - **[`docs/BUSYBODY-PROTOCOLS.md`](docs/BUSYBODY-PROTOCOLS.md)** — what this harness would need
-  from a shared core, written independently of lotek's sketch so the two can be diffed. Its
+  from a shared core, written independently of the sister project's sketch so the two can be diffed. Its
   headline is not comfortable: haru-pack's cases do not decompose into steps, so a step-wise
   `TargetDriver` would make this harness worse.
 
@@ -715,28 +788,28 @@ that only fixes its own breakage teaches nobody anything:
   is shareable. An unsafe emit target (symlink, or a non-empty/foreign directory) is refused up
   front (INV-BASE-01 posture), and a kit failure is a warning, never a build failure.
 
-### Tooling — BusyBody run-control hardening (adopted from lotek)
+### Tooling — BusyBody run-control hardening (adopted from a sister project)
 
 - **Single-instance run control (INV-CHAOS-13).** Two busybody sweeps each stage a real
   interpreter per worker and thrash the box into the OOM killer (seen while running a thick
   top-50 sweep next to another). A sweep now registers itself under a project-tagged
   `/tmp/harupack-busybody/` and **refuses to start (exit 3) while another is genuinely live**
   (pid alive + fresh heartbeat), reaping a dead/wedged run's stale marker rather than trusting
-  it. `HARUPACK_BUSYBODY_FORCE=1` overrides. Ported from lotek's BusyBody #738; pids are checked
+  it. `HARUPACK_BUSYBODY_FORCE=1` overrides. Ported from a sister project's BusyBody; pids are checked
   with `os.kill(pid, 0)`, so there's no ps-grep self-match trap. **Fix (same day):** the registry
   path was `tempfile.gettempdir()`-derived, so a sweep with its own `$TMPDIR` scratch registered
   somewhere private and the guard couldn't see across sweeps — found live on a top-100 run. Now a
   fixed `/tmp/harupack-busybody` (override `$HARUPACK_BUSYBODY_REGISTRY`).
 - **Fail-loud selection (INV-CHAOS-12).** An unknown `--persona`/`--case` name is now a setup
   failure (exit 2) that names the typo — `--persona forger,typo` no longer quietly runs only
-  forger and prints a clean verdict. Ported from lotek's BusyBody #558 (an unmatched selection
+  forger and prints a clean verdict. Ported from a sister project's BusyBody (an unmatched selection
   is fatal, not dropped). *A run that silently skipped what you asked for reads exactly like a
   healthy one* — the whole reason both guards exist.
 - **`--analyze` is a gate now (INV-CHAOS-14).** It used to always exit 0 — a reader, not a
   verdict — so a CI step that trusted it read a false pass on a run full of findings. It now
   exits 2 on a setup failure / environment abort, 1 on findings or an unfinished run, and 0 only
-  for a clean completed run. From an audit of `--analyze` against lotek's false-clean hardening
-  (#418/#682); the audit also confirmed under docker that the broad `No space left on device`
+  for a clean completed run. From an audit of `--analyze` against a sister project's false-clean
+  hardening; the audit also confirmed under docker that the broad `No space left on device`
   infra marker does NOT false-abort the FS-inducing personas (the launcher wraps the OS error),
   so that stayed as-is with a documenting note rather than a needless change.
 
