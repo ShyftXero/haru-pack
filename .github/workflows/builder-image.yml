@@ -80,9 +80,30 @@ jobs:
             fi
           fi
 
+          # Only move :latest when the tagged commit IS current origin/main HEAD. A builder-v<id>
+          # tag on an OLDER main commit (or a dispatch from a main that HEAD has moved past) still
+          # publishes :v<id>, but must not drag :latest backwards (r2 finding 5). lotek pins the
+          # digest regardless, so :latest is a convenience tag, not a contract.
+          MOVE_LATEST=0
+          if [ "${SHA}" = "$(git rev-parse FETCH_HEAD)" ]; then
+            MOVE_LATEST=1
+          fi
+
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "Builder image version: ${VERSION} (commit ${SHA}, on main)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "tags<<__TAGS_EOF__"
+            echo "${IMAGE}:v${VERSION}"
+            [ "${MOVE_LATEST}" = 1 ] && echo "${IMAGE}:latest"
+            echo "__TAGS_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "${MOVE_LATEST}" = 1 ]; then
+            echo "Builder image ${VERSION} (commit ${SHA}); :latest -> this build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::HEAD ${SHA} is behind origin/main HEAD; publishing :v${VERSION} but NOT moving :latest."
+            echo "Builder image ${VERSION} (commit ${SHA}); :latest NOT moved (HEAD behind origin/main)." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # qemu: arm64 cross-build, only when that platform is selected.
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
@@ -104,9 +125,9 @@ jobs:
           platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
           push: true
           provenance: false
-          tags: |
-            ${{ env.IMAGE }}:v${{ steps.ver.outputs.version }}
-            ${{ env.IMAGE }}:latest
+          # :v<id> always; :latest only when the tagged commit is current origin/main HEAD
+          # (computed in the gate step so :latest never moves backwards — r2 finding 5).
+          tags: ${{ steps.ver.outputs.tags }}
           build-args: |
             HARU_PACK_VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ steps.ver.outputs.sha }}

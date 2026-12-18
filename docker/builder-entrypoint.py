@@ -29,8 +29,9 @@ EXIT CODES
 
     0  every requested target built (and, for self-signed, verified)
     2  usage / configuration error (--target not in the allow-list, --script not a bare filename
-       inside /in, no input script in /in, --mode self-signed with no readable 0600 key,
-       --mode cert-file at all, bad --tier)
+       inside /in, an input — default or --script — that resolves outside /in (e.g. a symlink to
+       the key), --in/--out pointed into /signing, no input script in /in, --mode self-signed
+       with no readable 0600 key, --mode cert-file at all, bad --tier)
     1  a `haru build` or `haru verify` failed for a target (its stderr is shown)
 
 OFFLINE: the image seeds the per-build uv into a file:// mirror (HARUPACK_UV_BASE) and sets
@@ -96,11 +97,42 @@ def _input_candidates(target: str, script_override: str) -> list[str]:
     return [f"lotek_runner_{os_}.py", "lotek_runner.py"]
 
 
+class InputEscape(Exception):
+    """An input candidate is present but its real path is NOT inside the input mount.
+
+    Raised by `_find_input` when a candidate — a default lookup name OR a `--script`
+    override — is a symlink (or otherwise resolves) out of `in_dir`. Refusing loudly stops a
+    planted `lotek_runner.py -> /signing/key` from being handed to `haru build` and packed
+    into the shipped binary with exit 0 (PR #88 Plague review r2, finding 1).
+    """
+
+    def __init__(self, name: str, resolved: Path) -> None:
+        self.name = name
+        self.resolved = resolved
+        super().__init__(f"{name!r} resolves to {resolved}, outside the input dir")
+
+
 def _find_input(in_dir: Path, target: str, script_override: str) -> Path | None:
+    """First candidate that is a regular file CONFINED to in_dir; None if none are present.
+
+    This is the single confinement gate for BOTH lookup paths: the default lookup table and
+    the `--script` override both funnel through `_input_candidates`, so enforcing here covers
+    them with one rule. A candidate is accepted only if its REAL path (symlinks resolved)
+    sits directly in in_dir. A candidate that is present but escapes in_dir — a symlink to
+    `/signing/key`, say — raises `InputEscape` rather than being silently skipped, so a
+    planted link fails the build loudly instead of quietly packing the target file.
+    """
+    in_real = in_dir.resolve()
     for name in _input_candidates(target, script_override):
         p = in_dir / name
-        if p.is_file():
-            return p
+        if not (p.is_symlink() or p.exists()):
+            continue  # absent: try the next candidate
+        resolved = p.resolve()
+        if resolved.parent != in_real:
+            raise InputEscape(name, resolved)  # escapes the mount: refuse loudly
+        if resolved.is_file():
+            return resolved  # a regular file whose real path is inside in_dir
+        # present and confined but not a regular file (e.g. a directory): skip, as before
     return None
 
 
@@ -112,7 +144,12 @@ def _key_is_safe(key: Path) -> bool:
 
 def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
                key: str, script_override: str, verify: bool) -> int:
-    script = _find_input(in_dir, target, script_override)
+    try:
+        script = _find_input(in_dir, target, script_override)
+    except InputEscape as e:
+        _err(f"[{target}] input {e.name!r} resolves outside {in_dir} (symlink escape?): "
+             f"{e.resolved}; refused. Inputs must be real files inside the /in mount.")
+        return 2
     if script is None:
         _err(f"[{target}] no input script found in {in_dir}; looked for "
              f"{', '.join(_input_candidates(target, script_override))}")
@@ -138,6 +175,11 @@ def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
                  f"Own it as the --user uid on the host before mounting.")
             return 2
         cmd += ["--self-signed", "--sign-key", key]
+
+    # Create /out only now — after the input and (for self-signed) the key have passed their
+    # checks — so a refused build (bad input, symlink escape, unreadable key) leaves no
+    # filesystem trace, the same guarantee the target allow-list gives upstream.
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     # Clear a prior run's artifact so a FAILED rebuild cannot leave a stale binary behind for a
     # consumer that collects /out without checking the exit code. A legacy directory at this
@@ -232,9 +274,10 @@ def main(argv: list[str]) -> int:
              "build --mode unsigned and sign /out/lotek_runner.exe yourself afterwards.")
         return 2
 
-    # --script must be a BARE filename that resolves inside /in — no '/', no '..', no absolute
-    # path, no symlink escape — so it can never hand `haru build` a file outside the input mount
-    # (e.g. the mounted signing key via '../signing/key').
+    # --script must be a BARE filename (no '/', no '..', no absolute path). This is an early,
+    # name-level guard with a clear message. The ACTUAL confinement — that the resolved input
+    # (symlinks included) sits inside /in — is enforced for BOTH --script AND the default lookup
+    # table in one place, `_find_input`, so the mounted signing key can never reach `haru build`.
     if args.script:
         if args.script != Path(args.script).name or args.script in (".", ".."):
             _err(f"--script must be a bare filename inside /in (no '/', no '..'); "
@@ -245,12 +288,16 @@ def main(argv: list[str]) -> int:
     if not in_dir.is_dir():
         _err(f"input dir {in_dir} is not a directory (mount it: -v <host-in>:/in:ro)")
         return 2
-    if args.script:
-        resolved = (in_dir / args.script).resolve()
-        if resolved.parent != in_dir.resolve():
-            _err(f"--script {args.script!r} resolves outside {in_dir} (symlink escape?); refused")
+
+    # Defense-in-depth: argv is lotek-controlled, but keep --in/--out out of the signing mount
+    # so a redirected --in /signing can't turn the key dir into an input source (r2 finding 2).
+    signing = Path(DEFAULT_KEY).parent.resolve()  # /signing
+    for flag, d in (("--in", in_dir), ("--out", out_dir)):
+        rd = d.resolve()
+        if rd == signing or signing in rd.parents:
+            _err(f"{flag} {d} resolves into the signing mount ({signing}); refused — the key "
+                 f"lives there and must not be an input or output root.")
             return 2
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     _say(f"targets={','.join(targets)} mode={args.mode} tier={args.tier} "
          f"in={in_dir} out={out_dir}")

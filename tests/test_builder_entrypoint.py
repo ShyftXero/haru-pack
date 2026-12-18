@@ -91,8 +91,17 @@ def test_allowed_targets_are_exactly_the_two(in_out, monkeypatch, capsys):
 # --------------------------------------------------------------- --script confinement
 
 @pytest.mark.parametrize("bad", ["../signing/key", "sub/dir.py", "/etc/passwd", ".."])
-def test_script_must_be_bare_filename(in_out, bad, monkeypatch):
+def test_script_must_be_bare_filename(in_out, tmp_path, bad, monkeypatch):
     in_dir, out_dir = in_out
+    # Make the escape targets REAL so the refusal comes from the guard, not from "no such file"
+    # (the r2 review flagged ../signing/key, sub/dir.py and .. as passing vacuously). With the
+    # files present, a regression that dropped the bare-name / confinement check would actually
+    # find and build them — and then the stubbed subprocess.run below fails the test loudly.
+    #   ../signing/key -> tmp_path/signing/key (in_dir is tmp_path/in), the mounted-key path.
+    (tmp_path / "signing").mkdir()
+    (tmp_path / "signing" / "key").write_text("-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n")
+    (in_dir / "sub").mkdir()
+    (in_dir / "sub" / "dir.py").write_text("print('hi')\n")
     monkeypatch.setattr(be.subprocess, "run",
                         lambda *a, **k: pytest.fail("haru build must not run for a bad --script"))
     rc = be.main(["--target", "linux-x86_64", "--script", bad,
@@ -109,6 +118,53 @@ def test_script_symlink_escape_refused(in_out, tmp_path, monkeypatch):
                         lambda *a, **k: pytest.fail("haru build must not run for an escaping link"))
     rc = be.main(["--target", "linux-x86_64", "--script", "evil.py",
                   "--in", str(in_dir), "--out", str(out_dir)])
+    assert rc == 2
+
+
+def test_default_path_symlink_escape_refused_and_writes_nothing(in_out, tmp_path, monkeypatch):
+    # The r2 CONCERN: on the DEFAULT lookup path (no --script, the one lotek uses) a symlinked
+    # input still escaped /in, and the mounted signing key got packed with exit 0. Reproduce it:
+    # /in/lotek_runner.py -> a key file outside /in, default --mode unsigned.
+    in_dir, out_dir = in_out
+    (in_dir / "lotek_runner.py").unlink()     # drop the fixture's real file
+    key = tmp_path / "signing" / "key"
+    key.parent.mkdir()
+    key.write_text("-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n")
+    (in_dir / "lotek_runner.py").symlink_to(key)   # default candidate, escapes /in
+    monkeypatch.setattr(be.subprocess, "run",
+                        lambda *a, **k: pytest.fail("haru build must not run for an escaping link"))
+    rc = be.main(["--target", "linux-x86_64",
+                  "--in", str(in_dir), "--out", str(out_dir)])
+    assert rc == 2
+    assert list(out_dir.iterdir()) == []      # refused before any build: no output written
+
+
+def test_default_path_symlink_inside_in_is_accepted(in_out, tmp_path, monkeypatch):
+    # A symlink that resolves INSIDE /in is legitimate and must still build (the fix confines,
+    # it does not ban symlinks outright).
+    in_dir, out_dir = in_out
+    (in_dir / "lotek_runner.py").unlink()
+    real = in_dir / "actual_runner.py"
+    real.write_text("print('hi')\n")
+    (in_dir / "lotek_runner.py").symlink_to(real)   # bare name, resolves within /in
+    monkeypatch.setattr(be.subprocess, "run", _fake_run(0))
+    rc = be.main(["--target", "linux-x86_64", "--in", str(in_dir), "--out", str(out_dir)])
+    assert rc == 0
+    assert (out_dir / "lotek_runner.linux-x86_64").is_file()
+
+
+def test_in_into_signing_mount_refused(in_out, tmp_path, monkeypatch):
+    # r2 finding 2: --in redirected into the signing mount must be refused. DEFAULT_KEY is
+    # /signing/key, so patch it to a tmp dir to exercise the rule without a real /signing.
+    in_dir, out_dir = in_out
+    fake_signing = tmp_path / "signing"
+    (fake_signing).mkdir()
+    (fake_signing / "lotek_runner.py").write_text("print('hi')\n")
+    monkeypatch.setattr(be, "DEFAULT_KEY", str(fake_signing / "key"))
+    monkeypatch.setattr(be.subprocess, "run",
+                        lambda *a, **k: pytest.fail("build must not run with --in inside /signing"))
+    rc = be.main(["--target", "linux-x86_64",
+                  "--in", str(fake_signing), "--out", str(out_dir)])
     assert rc == 2
 
 

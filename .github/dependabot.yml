@@ -20,10 +20,10 @@ updates:
     commit-message:
       prefix: ci
 
-  # The builder image's base is pinned by digest (`FROM debian:12-slim@sha256:…`). Without this,
-  # that digest never gets a bump and silently goes stale (it already did once — the Plague's PR
-  # #88 review caught a base digest months behind the live 12-slim index). Dependabot proposes
-  # the digest bumps; the Dockerfile is the only thing with a `FROM`.
+  # Both Dockerfiles under docker/ pin their base by digest (`FROM debian:12-slim@sha256:…`):
+  # builder.Dockerfile and flex.Dockerfile. Without this, those digests never get a bump and
+  # silently go stale (both did once — the Plague's PR #88 review caught them behind the live
+  # 12-slim index). Dependabot proposes the digest bumps for every `FROM` it finds under /docker.
   - package-ecosystem: docker
     directory: /docker
     schedule:
