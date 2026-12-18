@@ -3,7 +3,7 @@
 # WHY THIS EXISTS: `docker/builder.Dockerfile` installs these with `uv pip install
 # --require-hashes` BEFORE installing haru-pack itself `--no-deps`, so every third-party wheel
 # that ends up in an image which handles a signing key is pinned AND integrity-checked
-# (INV-SUPPLY-08). lotek's Plague review flagged haru-pack's Python deps as unhashed; this
+# (INV-SUPPLY-08). Review flagged haru-pack's Python deps as unhashed; this
 # closes that. `--universal` resolves across OS/arch so one file serves both the amd64 and the
 # arm64 image. Regenerate after a dependency bump with:
 #
