@@ -34,7 +34,7 @@ jobs:
           - python-version: "3.12"
             toolchain: false     # pure-Python floor check; launcher tests skip, by design
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v5
       - run: uv python install ${{ matrix.python-version }}
       - run: uv venv --python ${{ matrix.python-version }}
