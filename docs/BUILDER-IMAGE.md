@@ -121,9 +121,12 @@ system gcc even when the C compiler is set to zig, so a zig build is not actuall
 there. Using `system` sidesteps it and matches the proven Windows cross-build path (lotek#2268:
 system mingw works). zig is therefore not installed in this image at all.
 
-> Slimming note: `mingw-w64` pulls both i686 and x86_64 (win32 + posix) variants. Only
-> `x86_64-w64-mingw32-gcc` is used; narrowing the apt install to `gcc-mingw-w64-x86-64` would
-> cut a few hundred MB if image size matters.
+> Size: the published image is **~3.08 GB** (amd64; measured on PR #88). The `mingw-w64`
+> metapackage is the bulk of it — it pulls both i686 and x86_64 and both the win32 and posix
+> threading variants, where only `x86_64-w64-mingw32-gcc` is used. Narrowing the apt install to
+> `gcc-mingw-w64-x86-64` would cut a few hundred MB. The size is **left as-is on purpose** for
+> this release (Eli has not asked to slim it); the slimming is a documented follow-up, not a
+> blocker — lotek pins the digest and pulls once.
 
 ## Signing
 
@@ -141,6 +144,39 @@ haru refuses a group/other-readable key; the entrypoint pre-checks and exits `2`
 `--mode self-signed` writes a v3 footer and the entrypoint then runs `haru verify`. `--mode
 cert-file` is Windows Authenticode: haru does not hold the key, it records the deferred signing
 intent and emits the command to run against the PE later (see `docs/SIGNING.md`).
+
+## Releasing
+
+The builder image and the PyPI package are two artifacts cut from the **same commit**, so their
+versions match. Both the PyPI tag (`scripts/cut-release.sh` → `vYYYYMMDDHHMMSS`) and the image
+tag (`builder-vYYYYMMDDHHMMSS`) derive the build id from that commit's date
+(`src/haru_pack/_version.py`), so tagging the same `HEAD` twice gives the same `<build-id>`.
+
+Release order for a given `<build-id>` (`YYYYMMDDHHMMSS`, from the HEAD commit):
+
+1. **PyPI first.** Push `v<build-id>` (via `scripts/cut-release.sh`). `publish.yml` runs CI, then
+   publishes the wheel/sdist. This is the irreversible step — a yanked release is still a
+   released filename — so it goes first and gates the rest.
+2. **Then the image.** Push `builder-v<build-id>` on the **same commit**. `builder-image.yml`
+   builds `docker/builder.Dockerfile` and pushes `ghcr.io/shyftxero/haru-pack-builder:v<build-id>`
+   (+ `:latest`). The image carries haru-pack installed from this repo at that commit (not from
+   PyPI), so step 2 does not depend on step 1 having propagated — the ordering is about keeping
+   one `<build-id>` meaning one audited state, not a build dependency.
+3. **Record the digest.** `builder-image.yml`'s run summary prints the pushed
+   `ghcr.io/shyftxero/haru-pack-builder@sha256:<digest>`. Copy that `@sha256:` digest into the
+   release notes (and hand it to lotek). lotek pins the **digest**, never the tag — a tag is
+   mutable, the digest is the thing that was audited.
+
+```
+git tag -a v<build-id>        -m "haru-pack <build-id>"          # or: scripts/cut-release.sh
+git push origin v<build-id>                                       # -> PyPI (publish.yml)
+git tag -a builder-v<build-id> -m "haru-pack-builder <build-id>"  # same commit
+git push origin builder-v<build-id>                               # -> GHCR (builder-image.yml)
+# then read @sha256:<digest> from the builder-image run summary into the release notes
+```
+
+The image is ~3.08 GB (see the size note above); record it alongside the digest so pinners know
+what they are pulling.
 
 ## Consumer note (lotek)
 

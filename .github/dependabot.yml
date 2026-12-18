@@ -1,0 +1,17 @@
+# Keep the SHA-pinned GitHub Actions current. The builder-image workflow pins every third-party
+# action to a full commit SHA (a retagged action is a supply-chain path for an image that handles
+# a signing key); Dependabot proposes the bumps so the pins don't silently rot.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # `/` covers every workflow under .github/workflows/.
+    directory: /
+    schedule:
+      interval: weekly
+    # One PR for the docker/* actions instead of four.
+    groups:
+      docker-actions:
+        patterns:
+          - docker/*
+    commit-message:
+      prefix: ci

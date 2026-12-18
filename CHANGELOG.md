@@ -35,6 +35,16 @@ exit codes (0 ok, 2 usage, 1 build failure). Publish is `.github/workflows/build
 on a `builder-v*` tag; it records the pushed `@sha256:` digest so lotek pins the digest, not the
 tag.
 
+Release order (same commit, same `<build-id>`): push `v<build-id>` first — `publish.yml` ships
+the PyPI package (the one irreversible step) — then `builder-v<build-id>` for the GHCR image,
+then copy the `@sha256:` digest from the builder run summary into the release notes. Full
+runbook in `docs/BUILDER-IMAGE.md` (§Releasing). The publish workflow **pins every third-party
+action to a full commit SHA** (with the version in a trailing comment) and grants `packages:
+write` only on the push job, because it ships an image that handles a signing key — a retagged
+action would be a supply-chain path; `.github/dependabot.yml` keeps the pins current. The
+published image is ~3.08 GB (the `mingw-w64` metapackage is the bulk); the size is left as-is for
+this release and slimming is a documented follow-up.
+
 ## 2026-11-26
 
 ### default uv bumped to 0.13.10 (INV-SUPPLY-01)
