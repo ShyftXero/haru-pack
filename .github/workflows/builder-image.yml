@@ -25,7 +25,12 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/haru-pack-builder
+  # Hardcoded lowercase, matching docs/BUILDER-IMAGE.md. `${{ github.repository_owner }}` expands
+  # to `ShyftXero` (mixed case), and Docker refuses a mixed-case repository name — the first
+  # builder-v* push would die at `docker tag`/build-push with "repository name must be lowercase",
+  # publishing nothing and leaving lotek no digest to pin (PR #88 Plague r3 finding 2). This env
+  # feeds every downstream step (tag list, Record digest), so one value keeps them consistent.
+  IMAGE: ghcr.io/shyftxero/haru-pack-builder
 
 jobs:
   # Gate the publish on the same CI publish.yml requires. This image carries a signing key at

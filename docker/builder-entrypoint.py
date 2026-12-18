@@ -29,9 +29,10 @@ EXIT CODES
 
     0  every requested target built (and, for self-signed, verified)
     2  usage / configuration error (--target not in the allow-list, --script not a bare filename
-       inside /in, an input — default or --script — that resolves outside /in (e.g. a symlink to
-       the key), --in/--out pointed into /signing, no input script in /in, --mode self-signed
-       with no readable 0600 key, --mode cert-file at all, bad --tier)
+       inside /in, an input — default or --script — that is not a plain regular file inside /in
+       (a symlink to the key, a symlink loop, a hard link, or one swapped under us mid-build),
+       --in/--out pointed into /signing, no input script in /in, --mode self-signed with no
+       readable 0600 key, --mode cert-file at all, bad --tier)
     1  a `haru build` or `haru verify` failed for a target (its stderr is shown)
 
 OFFLINE: the image seeds the per-build uv into a file:// mirror (HARUPACK_UV_BASE) and sets
@@ -41,10 +42,13 @@ needs a seeded Python mirror, which this image does not carry — build thick el
 from __future__ import annotations
 
 import argparse
+import errno
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # os -> exe suffix, and the per-target output basename lotek expects. Windows is the #1
@@ -98,41 +102,82 @@ def _input_candidates(target: str, script_override: str) -> list[str]:
 
 
 class InputEscape(Exception):
-    """An input candidate is present but its real path is NOT inside the input mount.
+    """An input candidate is present but can't be safely used as a confined, regular file.
 
     Raised by `_find_input` when a candidate — a default lookup name OR a `--script`
-    override — is a symlink (or otherwise resolves) out of `in_dir`. Refusing loudly stops a
-    planted `lotek_runner.py -> /signing/key` from being handed to `haru build` and packed
-    into the shipped binary with exit 0 (PR #88 Plague review r2, finding 1).
+    override — cannot be pinned to a real, regular file whose real path sits directly in
+    `in_dir`: it resolves out of the mount (e.g. a symlink to `/signing/key`), its path can't
+    be resolved (a symlink loop), it is swapped to a symlink between the confinement check and
+    the open (a swap race), or it is a hard link that could alias a file outside the mount.
+    Refusing loudly (exit 2) stops a planted input from handing the signing key — or anything
+    else outside `/in` — to `haru build` and packing it into the shipped binary with exit 0
+    (PR #88 Plague review r2 finding 1 and r3 finding 1).
     """
 
-    def __init__(self, name: str, resolved: Path) -> None:
+    def __init__(self, name: str, detail: str) -> None:
         self.name = name
-        self.resolved = resolved
-        super().__init__(f"{name!r} resolves to {resolved}, outside the input dir")
+        self.detail = detail
+        super().__init__(f"{name!r}: {detail}")
 
 
-def _find_input(in_dir: Path, target: str, script_override: str) -> Path | None:
-    """First candidate that is a regular file CONFINED to in_dir; None if none are present.
+def _find_input(in_dir: Path, target: str, script_override: str) -> tuple[int, str] | None:
+    """Open the first candidate that is a regular file CONFINED to in_dir; None if none present.
 
-    This is the single confinement gate for BOTH lookup paths: the default lookup table and
-    the `--script` override both funnel through `_input_candidates`, so enforcing here covers
-    them with one rule. A candidate is accepted only if its REAL path (symlinks resolved)
-    sits directly in in_dir. A candidate that is present but escapes in_dir — a symlink to
-    `/signing/key`, say — raises `InputEscape` rather than being silently skipped, so a
-    planted link fails the build loudly instead of quietly packing the target file.
+    Returns an `(fd, candidate_name)` pair: an OS file descriptor opened read-only on the
+    confined input, plus the candidate's own lookup name (`lotek_runner.py`, not the resolved
+    target of an in-/in symlink). The caller copies the bytes FROM that fd into a private temp
+    dir and builds from the copy, so the file haru compiles is pinned the instant it is
+    validated — a later swap of the /in dentry can't change it (PR #88 Plague r3 finding 1).
+
+    This is the single confinement gate for BOTH lookup paths: the default lookup table and the
+    `--script` override both funnel through `_input_candidates`, so enforcing here covers them
+    with one rule. A candidate is accepted only if its REAL path (symlinks resolved) sits
+    directly in in_dir AND it opens O_NOFOLLOW as a regular file with a single link. A candidate
+    that is present but escapes in_dir (a symlink to `/signing/key`, say), can't be resolved (a
+    symlink loop), is swapped to a symlink under us (ELOOP on open), or is a hard link raises
+    `InputEscape` rather than being silently skipped. A present-but-confined candidate that is
+    not a regular file (e.g. a directory) is skipped, as before.
     """
     in_real = in_dir.resolve()
     for name in _input_candidates(target, script_override):
         p = in_dir / name
         if not (p.is_symlink() or p.exists()):
             continue  # absent: try the next candidate
-        resolved = p.resolve()
+        try:
+            resolved = p.resolve()
+        except (OSError, RuntimeError) as e:
+            # py3.12's resolve() raises RuntimeError on a symlink loop; OSError covers other
+            # resolution failures. Refuse with the documented rc 2, not an uncaught traceback.
+            raise InputEscape(name, f"cannot be resolved ({e})") from e
         if resolved.parent != in_real:
-            raise InputEscape(name, resolved)  # escapes the mount: refuse loudly
-        if resolved.is_file():
-            return resolved  # a regular file whose real path is inside in_dir
-        # present and confined but not a regular file (e.g. a directory): skip, as before
+            raise InputEscape(name, f"resolves to {resolved}, outside the input dir {in_real}")
+        if not resolved.is_file():
+            continue  # present and confined but not a regular file (e.g. a directory): skip
+        # Open the RESOLVED real file WITHOUT following a final symlink, so check and read land
+        # on one inode. If the dentry was swapped to a symlink (to the key, say) between the
+        # check above and here, O_NOFOLLOW fails with ELOOP and we refuse. O_NONBLOCK keeps a
+        # fifo from blocking the open.
+        try:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOENT):
+                raise InputEscape(
+                    name, "was replaced after the confinement check (symlink swap race?)") from e
+            raise InputEscape(name, f"could not be opened ({e})") from e
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            continue  # swapped to a non-regular file under us: skip, same as a directory
+        if st.st_nlink > 1:
+            # A hard link is a regular file whose real path is inside in_dir, so it slips past
+            # the checks above; refuse it here. It could alias a file outside the mount (the
+            # signing key) — including as the swap target of a race that O_NOFOLLOW can't see,
+            # since a hard link is not a symlink. Can't happen in-container (/in is :ro and a
+            # cross-mount link() is EXDEV); cheap defense in depth all the same.
+            os.close(fd)
+            raise InputEscape(name, "is a hard link (st_nlink > 1); refusing — a hard link can "
+                                    "alias a file outside the mount, e.g. the signing key")
+        return fd, name
     return None
 
 
@@ -145,15 +190,38 @@ def _key_is_safe(key: Path) -> bool:
 def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
                key: str, script_override: str, verify: bool) -> int:
     try:
-        script = _find_input(in_dir, target, script_override)
+        found = _find_input(in_dir, target, script_override)
     except InputEscape as e:
-        _err(f"[{target}] input {e.name!r} resolves outside {in_dir} (symlink escape?): "
-             f"{e.resolved}; refused. Inputs must be real files inside the /in mount.")
+        _err(f"[{target}] input {e.name!r} refused: {e.detail}. Inputs must be real files "
+             f"inside the /in mount.")
         return 2
-    if script is None:
+    if found is None:
         _err(f"[{target}] no input script found in {in_dir}; looked for "
              f"{', '.join(_input_candidates(target, script_override))}")
         return 2
+    fd, in_name = found
+
+    # Copy the opened input into a private 0700 temp dir (mkdtemp) under its own candidate name
+    # and build from THAT copy. `fd` was opened O_NOFOLLOW on the confined real file, so the
+    # bytes are pinned: a later swap of the /in dentry (regular file <-> symlink to the key)
+    # can't change what haru compiles — the check and the read are on one open file (PR #88
+    # Plague r3 finding 1). Using the candidate name (not an in-/in symlink's resolved target)
+    # also keeps the packed entrypoint stable, since haru derives it from the file's name.
+    work = None
+    try:
+        work = Path(tempfile.mkdtemp(prefix="haru-builder-in-"))
+        script = work / in_name
+        with open(script, "wb") as dst, os.fdopen(os.dup(fd), "rb") as src:
+            shutil.copyfileobj(src, dst)
+        return _run_build(out_dir, target, mode, tier, key, verify, script)
+    finally:
+        os.close(fd)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _run_build(out_dir: Path, target: str, mode: str, tier: str,
+               key: str, verify: bool, script: Path) -> int:
     out_path = out_dir / _output_name(target)
 
     cmd = ["haru", "build", str(script), "--target", target, "--tier", tier,
@@ -275,9 +343,11 @@ def main(argv: list[str]) -> int:
         return 2
 
     # --script must be a BARE filename (no '/', no '..', no absolute path). This is an early,
-    # name-level guard with a clear message. The ACTUAL confinement — that the resolved input
-    # (symlinks included) sits inside /in — is enforced for BOTH --script AND the default lookup
-    # table in one place, `_find_input`, so the mounted signing key can never reach `haru build`.
+    # name-level guard with a clear message. The ACTUAL confinement — that the input is a real,
+    # regular file inside /in — is enforced for BOTH --script AND the default lookup table in one
+    # place, `_find_input`, which OPENS the confined file (O_NOFOLLOW) and hands back a pinned fd.
+    # `_build_one` builds from a private copy of that fd, so even a swap race on the /in dentry
+    # cannot slip the mounted signing key into `haru build` (PR #88 Plague r3 finding 1).
     if args.script:
         if args.script != Path(args.script).name or args.script in (".", ".."):
             _err(f"--script must be a bare filename inside /in (no '/', no '..'); "
