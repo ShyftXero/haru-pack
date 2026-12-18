@@ -27,7 +27,7 @@
 # ARCHITECTURE: linux/amd64 (and linux/arm64 — arm64 compiles Nim from the pinned source, which
 # is slow; the publish workflow builds amd64 by default).
 
-FROM debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # The git-derived haru-pack build id (YYYYMMDDHHMMSS) and commit, recorded as OCI labels and
 # baked as a frozen version so `haru version` and wheel metadata report the real build, not
