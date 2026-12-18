@@ -1,0 +1,153 @@
+name: builder-image
+
+# Build and push the haru-pack BUILDER image (issue #87) to GHCR. lotek's dashboard runs it as
+# a sidecar to build runner binaries. The image is a PIN target: this workflow records the
+# pushed @sha256: digest in the run summary so lotek can pin it (a tag is mutable, a digest
+# is not).
+#
+# Separate from publish.yml on purpose: that one ships the PyPI package on a `v*` tag; this one
+# ships a container on a `builder-v*` tag, so the two never collide.
+on:
+  push:
+    tags: ["builder-v*"]
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Image platforms (arm64 compiles Nim from source and is slow)"
+        default: "linux/amd64"
+        type: choice
+        options:
+          - "linux/amd64"
+          - "linux/amd64,linux/arm64"
+
+# Least privilege by default; `packages: write` is granted only on the job that pushes.
+permissions:
+  contents: read
+
+env:
+  # Hardcoded lowercase, matching docs/BUILDER-IMAGE.md. `${{ github.repository_owner }}` expands
+  # to `ShyftXero` (mixed case), and Docker refuses a mixed-case repository name — the first
+  # builder-v* push would die at `docker tag`/build-push with "repository name must be lowercase",
+  # publishing nothing and leaving lotek no digest to pin (PR #88 Plague r3 finding 2). This env
+  # feeds every downstream step (tag list, Record digest), so one value keeps them consistent.
+  IMAGE: ghcr.io/shyftxero/haru-pack-builder
+
+jobs:
+  # Gate the publish on the same CI publish.yml requires. This image carries a signing key at
+  # run time, so it must not ship from a commit the test suite has not passed. Reused by path,
+  # exactly as publish.yml does — a local reusable workflow is referenced by path, not SHA.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-and-push:
+    needs: ci
+    runs-on: ubuntu-latest
+    # The only job, and the only one that needs to write the GHCR package.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Third-party actions are pinned by full commit SHA (not a mutable tag) because this
+      # workflow has `packages: write` and publishes the image lotek runs with signing material —
+      # a retagged action would be a direct supply-chain path. Dependabot (.github/dependabot.yml)
+      # proposes the bumps; the trailing comment is the human-readable version.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0          # the version is derived from the HEAD commit's date
+
+      # The git-derived build id (bare YYYYMMDDHHMMSS, UTC — matches src/haru_pack/_version.py)
+      # and the tag, PLUS the publish gate. Nothing below this step (login, build, push) runs
+      # unless every assertion here passes.
+      - name: Compute version and gate the publish
+        id: ver
+        run: |
+          set -euo pipefail
+          CT="$(git show -s --format=%ct HEAD)"
+          VERSION="$(date -u -d "@${CT}" +%Y%m%d%H%M%S)"
+          SHA="$(git rev-parse HEAD)"
+
+          # Refuse to publish from a commit that is not on main. cut-release.sh enforces the same
+          # rule for the PyPI tag; this is the container equivalent, so a builder-v* tag — or a
+          # workflow_dispatch — on an unmerged branch cannot push :v<id> or :latest.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${SHA}" FETCH_HEAD; then
+            echo "::error::HEAD ${SHA} is not an ancestor of origin/main; refusing to publish a builder image from an unmerged commit."
+            exit 1
+          fi
+
+          # On a tag push, the tag's id must equal the id derived from the commit's date, so
+          # builder-v<id> always means image v<id> built from that exact commit (the docs' promise).
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_ID="${GITHUB_REF_NAME#builder-v}"
+            if [ "${TAG_ID}" != "${VERSION}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} (id ${TAG_ID}) != the commit's build id ${VERSION}; tag the exact commit cut-release.sh tagged."
+              exit 1
+            fi
+          fi
+
+          # Only move :latest when the tagged commit IS current origin/main HEAD. A builder-v<id>
+          # tag on an OLDER main commit (or a dispatch from a main that HEAD has moved past) still
+          # publishes :v<id>, but must not drag :latest backwards (r2 finding 5). lotek pins the
+          # digest regardless, so :latest is a convenience tag, not a contract.
+          MOVE_LATEST=0
+          if [ "${SHA}" = "$(git rev-parse FETCH_HEAD)" ]; then
+            MOVE_LATEST=1
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<__TAGS_EOF__"
+            echo "${IMAGE}:v${VERSION}"
+            [ "${MOVE_LATEST}" = 1 ] && echo "${IMAGE}:latest"
+            echo "__TAGS_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "${MOVE_LATEST}" = 1 ]; then
+            echo "Builder image ${VERSION} (commit ${SHA}); :latest -> this build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::HEAD ${SHA} is behind origin/main HEAD; publishing :v${VERSION} but NOT moving :latest."
+            echo "Builder image ${VERSION} (commit ${SHA}); :latest NOT moved (HEAD behind origin/main)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # qemu: arm64 cross-build, only when that platform is selected.
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/builder.Dockerfile
+          platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
+          push: true
+          provenance: false
+          # :v<id> always; :latest only when the tagged commit is current origin/main HEAD
+          # (computed in the gate step so :latest never moves backwards — r2 finding 5).
+          tags: ${{ steps.ver.outputs.tags }}
+          build-args: |
+            HARU_PACK_VERSION=${{ steps.ver.outputs.version }}
+            GIT_SHA=${{ steps.ver.outputs.sha }}
+
+      # The thing lotek pins. Record it loudly; a tag can move, this cannot.
+      - name: Record digest
+        run: |
+          {
+            echo "## Pushed image"
+            echo ""
+            echo '```'
+            echo "${{ env.IMAGE }}:v${{ steps.ver.outputs.version }}"
+            echo "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
+            echo '```'
+            echo ""
+            echo "lotek pins the **digest** form (\`@sha256:…\`), never the tag."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "DIGEST: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"

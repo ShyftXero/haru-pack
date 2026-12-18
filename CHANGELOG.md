@@ -3,6 +3,71 @@
 Stuff worth knowing about, newest first. Dates are when it landed on `main`. The precise
 version of any security claim lives in `INVARIANTS.md`; this file is the human-readable trail.
 
+## 2026-12-17
+
+### builder image: a pinned, offline toolchain for lotek's sidecar builds (issue #87)
+
+New `docker/builder.Dockerfile` publishes `ghcr.io/shyftxero/haru-pack-builder` — a container
+that carries haru-pack and its whole toolchain so lotek's dashboard can build runner binaries
+(`lotek_runner.exe`, a Linux runner) from a sidecar instead of growing its own image with Nim,
+uv and a C cross-compiler. Full reference in `docs/BUILDER-IMAGE.md`.
+
+It builds with the network disabled. `haru build` otherwise makes one fetch even at the
+`default` tier — the per-build `uv` download — so the image seeds the pinned uv assets into a
+`file://` mirror at build time (`docker/seed-uv-mirror.py`) and sets `HARUPACK_UV_BASE` to it.
+The seed is verified against `pins.toml` before it lands and `bundle_uv` re-verifies what it
+reads, so the mirror changes only where the bytes come from, never whether they are trusted
+(INV-SUPPLY-01, INV-SUPPLY-10/11). `default` and `thin` builds then run under
+`docker run --network none`; `thick` is not offered because its Python download is not seeded.
+
+haru-pack's third-party dependencies are installed **with hashes** here
+(`docker/builder-requirements.txt`, a `--generate-hashes` closure, installed via
+`uv pip install --require-hashes`; haru-pack itself is then installed `--no-deps`). This closes
+the unhashed-deps gap lotek's Plague review flagged for an image that handles a signing key
+(INV-SUPPLY-08). The image sets `HARUPACK_CC=system` and bakes `build-essential` + `mingw-w64`
+rather than zig: the native-Linux launcher links system gcc even under `--cc zig` (a bug found
+in lotek#2270), so `system` is the honest provider and gives the Windows cross-cc.
+
+The entrypoint (`docker/builder-entrypoint.py`) is a stable CLI: `--target`, `--mode`, a fixed
+input→output name mapping (windows-x86_64 → `lotek_runner.exe`, linux-x86_64 →
+`lotek_runner.linux-x86_64`), a read-only 0600 signing key at `/signing/key`, and documented
+exit codes (0 ok, 2 usage, 1 build failure). Publish is `.github/workflows/builder-image.yml`
+on a `builder-v*` tag; it records the pushed `@sha256:` digest so lotek pins the digest, not the
+tag.
+
+Release order (same commit, same `<build-id>`): push `v<build-id>` first — `publish.yml` ships
+the PyPI package (the one irreversible step) — then `builder-v<build-id>` for the GHCR image,
+then copy the `@sha256:` digest from the builder run summary into the release notes. Full
+runbook in `docs/BUILDER-IMAGE.md` (§Releasing). The publish workflow **pins every third-party
+action to a full commit SHA** (with the version in a trailing comment) and grants `packages:
+write` only on the push job, because it ships an image that handles a signing key — a retagged
+action would be a supply-chain path; `.github/dependabot.yml` keeps the pins current. The
+published image is ~3.08 GB (the `mingw-w64` metapackage is the bulk); the size is left as-is for
+this release and slimming is a documented follow-up.
+
+### builder image hardening (Plague review r1, PR #88)
+
+- **The build backend is now hashed too.** `docker/builder-build-requirements.txt` pins
+  `hatchling` and its closure with `--generate-hashes`; the image installs it `--require-hashes`
+  and builds haru-pack `--no-build-isolation --no-deps`, so nothing — not even the backend that
+  produces the wheel holding lotek's signing key — reaches PyPI unhashed during the build.
+- **The entrypoint confines its inputs before it builds.** `--target` is allow-listed to
+  `{windows-x86_64, linux-x86_64}` (exit 2 on anything else, so a traversal target can no longer
+  plant a stray dir in `/out`); `--script` must be a bare filename resolving inside `/in`; a
+  signing key must be readable by the container uid. New `tests/test_builder_entrypoint.py`
+  covers the traversal, `--script ../signing/key` and exit-code cases.
+- **`--mode cert-file` now fails** (exit 2, clear message) instead of exiting 0 with an unsigned
+  PE. This image cannot Authenticode-sign; unsigned is lotek's default and an operator asking for
+  cert-file gets an error, not a fake signature.
+- **The publish workflow is gated.** `builder-image.yml` now `needs:` CI (`ci.yml`, as
+  `publish.yml` does), refuses any commit not on `origin/main`, and asserts the `builder-v<id>`
+  tag id matches the computed build id — so a tag or dispatch on an unmerged branch cannot push
+  `:v<id>`/`:latest`.
+- **Docs state every residual supply-chain gap honestly** (the Nim compiler, the unpinned nimble
+  packages and puppy's `webby`/`libcurl` under the still-`proposed` INV-SUPPLY-02, and the
+  unpinned apt versions), and Dependabot now watches the base image digest (`docker` ecosystem).
+  The stale base digest was bumped to the current `debian:12-slim` index.
+
 ## 2026-11-26
 
 ### default uv bumped to 0.13.10 (INV-SUPPLY-01)
