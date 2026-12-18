@@ -21,10 +21,14 @@ docker run --rm --network none \
     -v <host-out>:/out \
     [-v <host-key>:/signing/key:ro] \
     ghcr.io/shyftxero/haru-pack-builder@sha256:<digest> \
-    --target <t[,t2]> \
-    --mode <unsigned|self-signed|cert-file> \
-    [--cert-ref /signing/cert] [--script NAME] [--tier default|thin] [--no-verify]
+    --target <windows-x86_64[,linux-x86_64]> \
+    --mode <unsigned|self-signed> \
+    [--script NAME] [--tier default|thin] [--no-verify]
 ```
+
+`--target` is **allow-listed** to `windows-x86_64` and `linux-x86_64` (the only targets this
+image can build offline); anything else exits `2` before a build starts. `--mode cert-file` is
+**refused** (exit `2`) — see *Signing* below.
 
 Pin the **digest** (`@sha256:…`), not the tag — the publish workflow prints it in the run
 summary. A tag is mutable; a digest is the thing you audited.
@@ -33,12 +37,12 @@ summary. A tag is mutable; a digest is the thing you audited.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--target` | (required) | One or more targets, comma-separated or repeated: `--target windows-x86_64,linux-x86_64`. |
-| `--mode` | `unsigned` | `unsigned`, `self-signed` (Ed25519 footer), or `cert-file` (Windows Authenticode, deferred). |
+| `--target` | (required) | One or both of `windows-x86_64`, `linux-x86_64`, comma-separated or repeated. Allow-listed: any other value exits `2` before building. |
+| `--mode` | `unsigned` | `unsigned` or `self-signed` (Ed25519 footer). `cert-file` is **refused** (exit `2`): this image cannot Authenticode-sign, and a cert-file run would emit an *unsigned* PE. |
 | `--tier` | `default` | `default` (uv bundled) or `thin` (nothing bundled). Both build offline. `thick` is **not** offered — it needs a Python mirror this image does not carry. |
-| `--sign-key` | `/signing/key` | Ed25519 key for `--mode self-signed`. Mount it **read-only, mode 0600**. |
-| `--cert-ref` | — | Cert path for `--mode cert-file` (Windows only). |
-| `--script NAME` | — | Use this input basename for **every** target instead of the default table below. |
+| `--sign-key` | `/signing/key` | Ed25519 key for `--mode self-signed`. Mount it **read-only, mode 0600**, owned by the uid you `--user`. |
+| `--cert-ref` | — | Accepted but unused (`--mode cert-file` is refused). |
+| `--script NAME` | — | Use this input basename for **every** target instead of the default table below. Must be a **bare filename** inside `/in` (no `/`, no `..`, no symlink escape), else exit `2`. |
 | `--no-verify` | (verify on) | Skip the `haru verify` that follows a self-signed build. |
 | `--in` / `--out` | `/in` / `/out` | Override the bind-mount dirs. |
 
@@ -71,7 +75,7 @@ world-writable.
 | code | meaning |
 |---|---|
 | `0` | every requested target built (and, for self-signed, `haru verify` passed) |
-| `2` | usage / configuration error: bad `--target`, no input script in `/in`, `--mode self-signed` with no readable 0600 key, `--mode cert-file` on a non-Windows target, or a bad `--tier` |
+| `2` | usage / configuration error: `--target` not in the allow-list, `--script` not a bare filename inside `/in`, no input script in `/in`, `--mode self-signed` with no readable 0600 key, `--mode cert-file` (always), or a bad `--tier` |
 | `1` | a `haru build` or `haru verify` failed for a target (its stderr is shown) |
 
 With multiple targets, the aggregate exit is the worst one, and a config error (`2`) always
@@ -99,18 +103,46 @@ Python interpreter, whose download is **not** seeded here — build thick images
 
 ## Supply-chain posture
 
-- **haru-pack's third-party deps are hashed.** `docker/builder-requirements.txt` is the
+What this image hashes, and — just as important — what it does **not**. lotek's reviewers audit
+the image against this list, so it is kept honest rather than flattering.
+
+**Hash-verified (a tampered artifact fails the build):**
+
+- **haru-pack's Python runtime deps.** `docker/builder-requirements.txt` is the
   `--generate-hashes` closure of haru-pack's runtime deps; the Dockerfile installs it with
-  `uv pip install --require-hashes`, then installs haru-pack itself `--no-deps`. This closes the
-  unhashed-deps gap lotek's Plague review flagged (INV-SUPPLY-08). Regenerate it after a
-  dependency bump (command in the file header).
-- **The toolchain is pinned.** Build-host uv comes from `docker/install-uv.py` (pinned+verified
-  against `pins.toml`); Nim comes from `haru bootstrap` (choosenim on amd64; pinned source on
-  arm64). The one named residual gap is the Nim compiler choosenim itself downloads — the same
+  `uv pip install --require-hashes` (INV-SUPPLY-08).
+- **haru-pack's Python build backend.** `docker/builder-build-requirements.txt` is the
+  `--generate-hashes` closure of `hatchling` (plus `packaging`, `pathspec`, `pluggy`, `tomlkit`,
+  `trove-classifiers`); it is installed `--require-hashes` and haru-pack is then built
+  `--no-build-isolation --no-deps`, so the backend that produces the wheel is pinned and verified
+  rather than fetched fresh from PyPI at build time. Regenerate both files after a dependency or
+  `[build-system]` bump (commands in their headers).
+- **The per-build uv** that the shipped launcher carries, and the **build-host uv**
+  (`docker/install-uv.py`), are pinned and digest-verified against `src/haru_pack/pins.toml`.
+- **The base image** is pinned by digest (`FROM debian:12-slim@sha256:…`), kept current by
+  Dependabot's `docker` ecosystem (`.github/dependabot.yml`).
+
+**Residual gaps — trusted, not verified (named so they are not mistaken for closed):**
+
+- **The Nim compiler.** `haru bootstrap` runs choosenim (itself pinned in `pins.toml`), but the
+  Nim toolchain choosenim then downloads from nim-lang.org is hashed by nothing here. This is the
   gap `INV-SUPPLY-01` documents for every haru-pack build.
-- **Provenance.** The image records `org.opencontainers.image.version` (the git-derived build id)
-  and `.revision` (the commit) as OCI labels, and bakes the build id as the frozen version so
-  `haru version` reports it.
+- **The nimble packages compiled into every launcher.** `zippy`, `puppy`, `parsetoml` and
+  `nimcrypto` are requested by version (`src/haru_pack/bootstrap.py`), but `INV-SUPPLY-02` stays
+  **`proposed`**: `build.compile_launcher` runs a bare `nim c` with no `--nimblePath` and no
+  lockfile, so Nim links whatever version is highest in the package dir, and puppy's transitive
+  deps **`webby` and `libcurl` are not pinned at all**. The same commit is not guaranteed to link
+  the same crypto. Do not read a green build as reproducibility here.
+- **The apt packages.** `mingw-w64`, `build-essential`, `curl`, `git`, `xz-utils`, `python3` are
+  installed by name at their newest bookworm version, not pinned. Debian *signs* them (so they are
+  authentic), but the versions float, so a rebuild of the same commit is **not** byte-identical.
+  Full reproducibility would need a `snapshot.debian.org` dated source or explicit `pkg=version`
+  pins; that is deferred because snapshot pins rot (a security point update removes the old
+  version from the mirror and breaks the rebuild) — the honest state today is "signed, unpinned".
+
+**Provenance.** The image records `org.opencontainers.image.version` (the git-derived build id)
+and `.revision` (the commit) as OCI labels, and bakes the build id as the frozen version so
+`haru version` reports it.
 
 ## Why `HARUPACK_CC=system` (not zig)
 
@@ -140,10 +172,26 @@ docker run --rm --network none -v ./in:/in:ro -v ./out:/out \
     --target windows-x86_64 --mode self-signed
 ```
 
-haru refuses a group/other-readable key; the entrypoint pre-checks and exits `2` with the fix.
-`--mode self-signed` writes a v3 footer and the entrypoint then runs `haru verify`. `--mode
-cert-file` is Windows Authenticode: haru does not hold the key, it records the deferred signing
-intent and emits the command to run against the PE later (see `docs/SIGNING.md`).
+The entrypoint pre-checks the key and exits `2` with the fix when it is group/other-readable
+(haru refuses it) **or** not readable by the container's uid (a 0600 key owned by another uid
+fails inside `haru build`; mount it owned by the uid you `--user`). It does **not** verify the
+mount is read-only — `:ro` is the caller's responsibility, documented in the contract, not
+enforced here.
+
+`--mode self-signed` writes a v3 Ed25519 footer and the entrypoint then runs `haru verify`. That
+verify is **self-consistency only**: it confirms the footer parses and the payload digest matches
+the footer. It does **not** bind the output to the *mounted* key, because `haru verify --pin`
+needs the network (`github:` / `keys-url:`) and the image runs `--network none`. Confirm the
+output carries the public key you expect by checking its `pubkey_sha256` against your published
+fingerprint out of band.
+
+**`--mode cert-file` is refused (exit `2`).** This image cannot perform Windows Authenticode
+signing — haru does not hold an Authenticode key — so a cert-file run would write an **unsigned**
+PE while the build still succeeded. Rather than recreate lotek's past "UI says signed, build is
+unsigned" split at this seam, the entrypoint fails fast with a clear message. **For lotek:**
+unsigned is the default and is fine; an operator who asks for `cert-file` gets a hard error, not a
+fake signature. If you need Authenticode, build `--mode unsigned` and sign `/out/lotek_runner.exe`
+yourself afterwards (see `docs/SIGNING.md`) — and do not label it signed until you have.
 
 ## Releasing
 

@@ -1,6 +1,10 @@
 # Keep the SHA-pinned GitHub Actions current. The builder-image workflow pins every third-party
 # action to a full commit SHA (a retagged action is a supply-chain path for an image that handles
 # a signing key); Dependabot proposes the bumps so the pins don't silently rot.
+#
+# NOTE on node20: all five pinned actions declare `using: node20`. When GitHub removes the node20
+# runtime, these actions stop working until bumped to node24 successors — watch for that, it will
+# not surface as a Dependabot PR.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -13,5 +17,16 @@ updates:
       docker-actions:
         patterns:
           - docker/*
+    commit-message:
+      prefix: ci
+
+  # The builder image's base is pinned by digest (`FROM debian:12-slim@sha256:…`). Without this,
+  # that digest never gets a bump and silently goes stale (it already did once — the Plague's PR
+  # #88 review caught a base digest months behind the live 12-slim index). Dependabot proposes
+  # the digest bumps; the Dockerfile is the only thing with a `FROM`.
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
     commit-message:
       prefix: ci

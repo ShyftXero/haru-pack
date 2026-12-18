@@ -12,9 +12,11 @@
 #   * The INSTALLED haru-pack is authoritative. flex overrides it with a read-only /src mount at
 #     run time (it tests the working tree); this image ships a fixed, pinned haru-pack and there
 #     is no PYTHONPATH override.
-#   * haru-pack's third-party deps are installed WITH HASHES (--require-hashes against
-#     docker/builder-requirements.txt), not `uv pip install /tmp/pkg` unhashed. This image holds
-#     a signing key at run time, so lotek's Plague review asked for the hashed closure
+#   * haru-pack's third-party deps AND its build backend are installed WITH HASHES
+#     (--require-hashes against docker/builder-requirements.txt and
+#     docker/builder-build-requirements.txt), and the package is built --no-build-isolation so
+#     nothing — not even hatchling — is fetched from PyPI unhashed. This image holds a signing
+#     key at run time, so lotek's Plague review asked for the fully hashed closure
 #     (INV-SUPPLY-08).
 #   * It bakes mingw-w64 and sets HARUPACK_CC=system. The native-Linux launcher links system gcc
 #     even when CC=zig (a haru-pack bug found in lotek#2270/#2268); `system` sidesteps it and
@@ -25,7 +27,7 @@
 # ARCHITECTURE: linux/amd64 (and linux/arm64 — arm64 compiles Nim from the pinned source, which
 # is slow; the publish workflow builds amd64 by default).
 
-FROM debian:12-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
+FROM debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # The git-derived haru-pack build id (YYYYMMDDHHMMSS) and commit, recorded as OCI labels and
 # baked as a frozen version so `haru version` and wheel metadata report the real build, not
@@ -70,22 +72,28 @@ RUN mkdir -p /opt/haru/data /opt/haru/buildcache /opt/haru-uv-mirror /in /out /s
 COPY pyproject.toml README.md hatch_build.py /tmp/pkg/
 COPY src /tmp/pkg/src
 COPY docker/install-uv.py docker/seed-uv-mirror.py docker/builder-entrypoint.py \
-     docker/builder-requirements.txt docker/builder.env \
+     docker/builder-requirements.txt docker/builder-build-requirements.txt docker/builder.env \
      docker/acquire-nim.sh docker/install-nim-binary.py docker/install-nim-source.py /tmp/
 
 # Freeze the version so the installed package reports the real build id (no .git here).
 RUN printf 'VERSION = "%s"\n' "${HARU_PACK_VERSION}" > /tmp/pkg/src/haru_pack/_frozen_version.py
 
-# Build-host uv (pinned+verified), a 3.12 venv, haru-pack's deps WITH HASHES, then haru-pack
-# itself --no-deps (its deps are already the hashed set). Then fail the build if the uv version
-# the image will SEED (docker/builder.env) disagrees with the one `haru build` will REQUEST
-# (bundle.UV_VERSION) — a drift would send a --network none build to GitHub for a missing asset.
+# Build-host uv (pinned+verified), a 3.12 venv, haru-pack's RUNTIME deps WITH HASHES, then the
+# BUILD BACKEND (hatchling + its closure) WITH HASHES, then haru-pack itself
+# --no-build-isolation --no-deps. Nothing reaches PyPI unhashed: build isolation is OFF so the
+# source build uses the hatchling we just hash-verified instead of fetching a fresh one. Then
+# fail the build if the uv version the image will SEED (docker/builder.env) disagrees with the
+# one `haru build` will REQUEST (bundle.UV_VERSION) — a drift would send a --network none build
+# to GitHub for a missing asset.
 RUN set -eu; \
     python3 /tmp/install-uv.py /tmp/pkg/src/haru_pack/pins.toml /usr/local/bin; \
     uv venv --python 3.12 /opt/venv; \
     uv pip install --no-cache-dir --python /opt/venv/bin/python --require-hashes \
         -r /tmp/builder-requirements.txt; \
-    uv pip install --no-cache-dir --python /opt/venv/bin/python --no-deps /tmp/pkg; \
+    uv pip install --no-cache-dir --python /opt/venv/bin/python --require-hashes \
+        -r /tmp/builder-build-requirements.txt; \
+    uv pip install --no-cache-dir --python /opt/venv/bin/python \
+        --no-build-isolation --no-deps /tmp/pkg; \
     . /tmp/builder.env; \
     BUNDLE_UV="$(/opt/venv/bin/python -c 'from haru_pack.bundle import UV_VERSION; print(UV_VERSION)')"; \
     [ "$UV_VERSION" = "$BUNDLE_UV" ] || { \
@@ -118,7 +126,8 @@ raise SystemExit(0 if ensure_nim_deps(find_nim()) else 'nimble deps failed')"; \
     chmod 1777 /in /out; \
     chmod 0755 /signing; \
     rm -rf /tmp/pkg /tmp/install-uv.py /tmp/seed-uv-mirror.py /tmp/builder-entrypoint.py \
-           /tmp/builder-requirements.txt /tmp/builder.env /tmp/acquire-nim.sh \
+           /tmp/builder-requirements.txt /tmp/builder-build-requirements.txt \
+           /tmp/builder.env /tmp/acquire-nim.sh \
            /tmp/install-nim-binary.py /tmp/install-nim-source.py
 
 # A build-time smoke as the kind of uid lotek will run us as: a permission mistake in the layer

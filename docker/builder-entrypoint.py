@@ -11,9 +11,13 @@ CONTRACT (see docs/BUILDER-IMAGE.md for the full reference)
         -v <in>:/in:ro -v <out>:/out [-v <key>:/signing/key:ro] \
         ghcr.io/shyftxero/haru-pack-builder@sha256:... \
         --target windows-x86_64[,linux-x86_64] \
-        --mode unsigned|self-signed|cert-file [--cert-ref /signing/cert]
+        --mode unsigned|self-signed
 
-INPUT -> OUTPUT MAPPING (per target; override the input with --script NAME)
+    --target is allow-listed to {windows-x86_64, linux-x86_64}; anything else exits 2 before a
+    build starts. --mode cert-file is REFUSED (exit 2): this image cannot Authenticode-sign, and
+    a cert-file run would otherwise emit an UNSIGNED PE while exiting 0.
+
+INPUT -> OUTPUT MAPPING (per target; override the input with --script NAME, a bare filename)
 
     target           input script (first found in /in)                output in /out
     windows-x86_64   lotek_runner_win.py, lotek_runner.py             lotek_runner.exe
@@ -24,8 +28,9 @@ INPUT -> OUTPUT MAPPING (per target; override the input with --script NAME)
 EXIT CODES
 
     0  every requested target built (and, for self-signed, verified)
-    2  usage / configuration error (bad --target, no input script in /in, --mode self-signed
-       with no readable 0600 key, --mode cert-file on a non-Windows target, bad --tier)
+    2  usage / configuration error (--target not in the allow-list, --script not a bare filename
+       inside /in, no input script in /in, --mode self-signed with no readable 0600 key,
+       --mode cert-file at all, bad --tier)
     1  a `haru build` or `haru verify` failed for a target (its stderr is shown)
 
 OFFLINE: the image seeds the per-build uv into a file:// mirror (HARUPACK_UV_BASE) and sets
@@ -46,6 +51,12 @@ from pathlib import Path
 _EXE_SUFFIX = {"windows": ".exe"}
 _OFFLINE_TIERS = ("thin", "default")
 DEFAULT_KEY = "/signing/key"
+
+# The only targets this image can build offline: they are the SEED_TARGETS whose uv asset the
+# image mirrors (docker/builder.env). Anything else either has no seeded uv or is not a thing
+# lotek asks for, so it is refused up front (exit 2) — BEFORE any `haru build` runs, so a
+# traversal payload like `linux-x86_64/../../etc` never reaches haru's output-dir creation.
+ALLOWED_TARGETS = ("windows-x86_64", "linux-x86_64")
 
 
 def _say(msg: str) -> None:
@@ -100,8 +111,7 @@ def _key_is_safe(key: Path) -> bool:
 
 
 def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
-               key: str, cert_ref: str, script_override: str, verify: bool) -> int:
-    os_, _arch = _split_target(target)
+               key: str, script_override: str, verify: bool) -> int:
     script = _find_input(in_dir, target, script_override)
     if script is None:
         _err(f"[{target}] no input script found in {in_dir}; looked for "
@@ -122,18 +132,23 @@ def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
             _err(f"[{target}] signing key {key} is group/other-readable; haru refuses it. "
                  f"`chmod 600` it on the host before mounting.")
             return 2
+        if not os.access(kp, os.R_OK):
+            _err(f"[{target}] signing key {key} is not readable by this container's uid "
+                 f"({os.getuid()}); a 0600 key owned by another uid fails inside the build. "
+                 f"Own it as the --user uid on the host before mounting.")
+            return 2
         cmd += ["--self-signed", "--sign-key", key]
-    elif mode == "cert-file":
-        if os_ != "windows":
-            _err(f"[{target}] --mode cert-file is Windows-only (Authenticode). "
-                 f"Use --mode self-signed for {target}.")
-            return 2
-        if not cert_ref or not Path(cert_ref).is_file():
-            _err(f"[{target}] --mode cert-file needs --cert-ref pointing at a mounted cert; "
-                 f"got {cert_ref!r}. (Authenticode is deferred: haru emits the signing "
-                 f"command, it does not hold the key.)")
-            return 2
-        cmd += ["--cert-file", cert_ref]
+
+    # Clear a prior run's artifact so a FAILED rebuild cannot leave a stale binary behind for a
+    # consumer that collects /out without checking the exit code. A legacy directory at this
+    # path (e.g. from the pre-allow-list traversal bug) is reported, not crashed on.
+    try:
+        out_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _err(f"[{target}] could not remove stale output {out_path}: {e}")
+        return 1
 
     _say(f"[{target}] {' '.join(cmd)}")
     rc = subprocess.run(cmd).returncode
@@ -155,7 +170,12 @@ def _build_one(in_dir: Path, out_dir: Path, target: str, mode: str, tier: str,
         if vr != 0:
             _err(f"[{target}] haru verify FAILED on {out_path} (exit {vr})")
             return 1
-        _say(f"[{target}] haru verify: footer + payload integrity OK")
+        # Self-consistency only: `haru verify` here checks the footer parses and the payload
+        # digest matches the footer. It does NOT tie the output to the MOUNTED key — `--pin`
+        # (github:/keys-url:) needs the network and we run --network none. Verify the published
+        # fingerprint out of band (see docs/BUILDER-IMAGE.md, "Signing").
+        _say(f"[{target}] haru verify: footer + payload integrity OK "
+             f"(self-consistency only; not bound to the mounted key)")
     return 0
 
 
@@ -167,7 +187,9 @@ def main(argv: list[str]) -> int:
                    help="target(s): repeatable or comma-separated, e.g. "
                         "--target windows-x86_64,linux-x86_64")
     p.add_argument("--mode", choices=("unsigned", "self-signed", "cert-file"),
-                   default="unsigned", help="signing mode (default: unsigned)")
+                   default="unsigned",
+                   help="signing mode (default: unsigned). 'cert-file' is accepted only to "
+                        "return a clear error: this image cannot Authenticode-sign.")
     p.add_argument("--tier", choices=_OFFLINE_TIERS, default="default",
                    help="haru tier; only offline-safe tiers are allowed here (default: default)")
     p.add_argument("--in", dest="in_dir", default="/in", help="input dir (default: /in)")
@@ -175,7 +197,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("--sign-key", default=DEFAULT_KEY,
                    help=f"Ed25519 key for --mode self-signed (default: {DEFAULT_KEY})")
     p.add_argument("--cert-ref", default="",
-                   help="cert path for --mode cert-file (Windows Authenticode, deferred)")
+                   help="accepted but unused: --mode cert-file is refused (this image cannot "
+                        "Authenticode-sign). Sign the PE yourself after an unsigned build.")
     p.add_argument("--script", default="",
                    help="use this input basename for EVERY target instead of the default table")
     p.add_argument("--no-verify", dest="verify", action="store_false", default=True,
@@ -191,10 +214,42 @@ def main(argv: list[str]) -> int:
         _err("no --target given. Example: --target windows-x86_64,linux-x86_64")
         return 2
 
+    # Allow-list the targets BEFORE anything is built, so a traversal payload
+    # (e.g. 'linux-x86_64/../../tmp/x') never reaches haru's output-dir creation and cannot
+    # plant a stray directory in the /out bind mount.
+    bad_targets = [t for t in targets if t not in ALLOWED_TARGETS]
+    if bad_targets:
+        _err(f"unsupported --target {', '.join(bad_targets)}; this builder only builds "
+             f"{', '.join(ALLOWED_TARGETS)} offline.")
+        return 2
+
+    # cert-file cannot be honored here: this image does not hold an Authenticode key, so the PE
+    # would come out UNSIGNED. Refuse loudly rather than exit 0 on an unsigned binary (lotek has
+    # shipped a "UI says signed, build is unsigned" split before; do not recreate it at this seam).
+    if args.mode == "cert-file":
+        _err("cert-file signing is not supported by this builder; the PE would be unsigned. "
+             "Use --mode unsigned (lotek's default) or --mode self-signed. For Authenticode, "
+             "build --mode unsigned and sign /out/lotek_runner.exe yourself afterwards.")
+        return 2
+
+    # --script must be a BARE filename that resolves inside /in — no '/', no '..', no absolute
+    # path, no symlink escape — so it can never hand `haru build` a file outside the input mount
+    # (e.g. the mounted signing key via '../signing/key').
+    if args.script:
+        if args.script != Path(args.script).name or args.script in (".", ".."):
+            _err(f"--script must be a bare filename inside /in (no '/', no '..'); "
+                 f"got {args.script!r}")
+            return 2
+
     in_dir, out_dir = Path(args.in_dir), Path(args.out_dir)
     if not in_dir.is_dir():
         _err(f"input dir {in_dir} is not a directory (mount it: -v <host-in>:/in:ro)")
         return 2
+    if args.script:
+        resolved = (in_dir / args.script).resolve()
+        if resolved.parent != in_dir.resolve():
+            _err(f"--script {args.script!r} resolves outside {in_dir} (symlink escape?); refused")
+            return 2
     out_dir.mkdir(parents=True, exist_ok=True)
 
     _say(f"targets={','.join(targets)} mode={args.mode} tier={args.tier} "
@@ -203,7 +258,7 @@ def main(argv: list[str]) -> int:
     worst = 0
     for target in targets:
         rc = _build_one(in_dir, out_dir, target, args.mode, args.tier,
-                        args.sign_key, args.cert_ref, args.script, args.verify)
+                        args.sign_key, args.script, args.verify)
         # 2 (usage) outranks 1 (build failure) for the aggregate exit, so a config mistake is
         # never masked by a later target's build error.
         worst = 2 if (worst == 2 or rc == 2) else max(worst, rc)

@@ -45,6 +45,29 @@ action would be a supply-chain path; `.github/dependabot.yml` keeps the pins cur
 published image is ~3.08 GB (the `mingw-w64` metapackage is the bulk); the size is left as-is for
 this release and slimming is a documented follow-up.
 
+### builder image hardening (Plague review r1, PR #88)
+
+- **The build backend is now hashed too.** `docker/builder-build-requirements.txt` pins
+  `hatchling` and its closure with `--generate-hashes`; the image installs it `--require-hashes`
+  and builds haru-pack `--no-build-isolation --no-deps`, so nothing — not even the backend that
+  produces the wheel holding lotek's signing key — reaches PyPI unhashed during the build.
+- **The entrypoint confines its inputs before it builds.** `--target` is allow-listed to
+  `{windows-x86_64, linux-x86_64}` (exit 2 on anything else, so a traversal target can no longer
+  plant a stray dir in `/out`); `--script` must be a bare filename resolving inside `/in`; a
+  signing key must be readable by the container uid. New `tests/test_builder_entrypoint.py`
+  covers the traversal, `--script ../signing/key` and exit-code cases.
+- **`--mode cert-file` now fails** (exit 2, clear message) instead of exiting 0 with an unsigned
+  PE. This image cannot Authenticode-sign; unsigned is lotek's default and an operator asking for
+  cert-file gets an error, not a fake signature.
+- **The publish workflow is gated.** `builder-image.yml` now `needs:` CI (`ci.yml`, as
+  `publish.yml` does), refuses any commit not on `origin/main`, and asserts the `builder-v<id>`
+  tag id matches the computed build id — so a tag or dispatch on an unmerged branch cannot push
+  `:v<id>`/`:latest`.
+- **Docs state every residual supply-chain gap honestly** (the Nim compiler, the unpinned nimble
+  packages and puppy's `webby`/`libcurl` under the still-`proposed` INV-SUPPLY-02, and the
+  unpinned apt versions), and Dependabot now watches the base image digest (`docker` ecosystem).
+  The stale base digest was bumped to the current `debian:12-slim` index.
+
 ## 2026-11-26
 
 ### default uv bumped to 0.13.10 (INV-SUPPLY-01)
