@@ -3,6 +3,6 @@
 # Keep this in sync with pyproject.toml `[build-system] requires`. It is a SEPARATE closure
 # from docker/builder-requirements.txt (the runtime deps): the backend is what runs INSIDE the
 # image build to turn the source tree into the haru-pack wheel, so it has to be hashed too (a
-# compromised hatchling could rewrite the haru-pack that holds lotek's signing key). See the
+# compromised hatchling could rewrite the haru-pack that holds the consumer's signing key). See the
 # header of the generated .txt for the regenerate command.
 hatchling

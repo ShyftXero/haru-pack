@@ -3,6 +3,35 @@
 Stuff worth knowing about, newest first. Dates are when it landed on `main`. The precise
 version of any security claim lives in `INVARIANTS.md`; this file is the human-readable trail.
 
+## 2026-12-18
+
+### builder image: outputs named after the input, no consumer names baked in (issue #96)
+
+The builder image entrypoint (`docker/builder-entrypoint.py`) picked its input from a fixed table
+of one downstream project's filenames and always wrote that project's output names, whatever you
+fed it. A general offline builder should not do that. The input is now chosen by name and the
+output is derived from it:
+
+- **`--script NAME`** sets the input basename for every target (generic default: `main.py`).
+  **`--script-for TARGET=FILE`** overrides one target, e.g. `--script-for windows-x86_64=win.py`.
+- The output is the input script's **stem** plus the per-target suffix — `--script app.py` writes
+  `app.exe` (windows-x86_64) and `app.linux-x86_64` (linux-x86_64).
+- **`--name BASENAME`** overrides the output stem for every target, validated as a bare safe
+  basename (letters, digits, `.`, `-`, `_`; no `/`, no `..`), so two per-target scripts can share
+  one base name: `--name runner` → `runner.exe` + `runner.linux-x86_64`.
+
+**This changes the CLI.** The old per-target input lookup and the fixed output names are gone; a
+caller that relied on them must now pass `--script`/`--script-for` and (if it wants a specific base
+name) `--name`. The pinned digest a consumer already uses is unaffected until it bumps.
+
+Every security property from the PR #88 review is kept: the single input confinement gate
+(`O_NOFOLLOW` + `S_ISREG` + `st_nlink == 1`, build from a private 0700 copy, symlink/loop/hard-link
+escapes refused with exit 2, the swap-race fix), the target allow-list that exits 2 before any
+filesystem effect, `--in`/`--out` kept out of `/signing`, cert-file refused, and unsigned as the
+default. `--script`/`--script-for`/`--name` are all validated as bare safe basenames (exit 2
+otherwise). No downstream project name remains in `docker/`, `docs/BUILDER-IMAGE.md`, the
+entrypoint, the tests or the publish workflow.
+
 ## 2026-12-17
 
 ### builder image: a pinned, offline toolchain for sidecar builds (issue #87)

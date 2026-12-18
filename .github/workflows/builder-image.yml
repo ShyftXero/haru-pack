@@ -1,9 +1,8 @@
 name: builder-image
 
-# Build and push the haru-pack BUILDER image (issue #87) to GHCR. lotek's dashboard runs it as
-# a sidecar to build runner binaries. The image is a PIN target: this workflow records the
-# pushed @sha256: digest in the run summary so lotek can pin it (a tag is mutable, a digest
-# is not).
+# Build and push the haru-pack BUILDER image (issue #87) to GHCR. A consumer runs it as a sidecar
+# to build native binaries. The image is a PIN target: this workflow records the pushed @sha256:
+# digest in the run summary so a consumer can pin it (a tag is mutable, a digest is not).
 #
 # Separate from publish.yml on purpose: that one ships the PyPI package on a `v*` tag; this one
 # ships a container on a `builder-v*` tag, so the two never collide.
@@ -28,7 +27,7 @@ env:
   # Hardcoded lowercase, matching docs/BUILDER-IMAGE.md. `${{ github.repository_owner }}` expands
   # to `ShyftXero` (mixed case), and Docker refuses a mixed-case repository name — the first
   # builder-v* push would die at `docker tag`/build-push with "repository name must be lowercase",
-  # publishing nothing and leaving lotek no digest to pin (PR #88 Plague r3 finding 2). This env
+  # publishing nothing and leaving no digest to pin (PR #88 review r3 finding 2). This env
   # feeds every downstream step (tag list, Record digest), so one value keeps them consistent.
   IMAGE: ghcr.io/shyftxero/haru-pack-builder
 
@@ -48,7 +47,7 @@ jobs:
       packages: write
     steps:
       # Third-party actions are pinned by full commit SHA (not a mutable tag) because this
-      # workflow has `packages: write` and publishes the image lotek runs with signing material —
+      # workflow has `packages: write` and publishes the image a consumer runs with signing material —
       # a retagged action would be a direct supply-chain path. Dependabot (.github/dependabot.yml)
       # proposes the bumps; the trailing comment is the human-readable version.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -87,8 +86,8 @@ jobs:
 
           # Only move :latest when the tagged commit IS current origin/main HEAD. A builder-v<id>
           # tag on an OLDER main commit (or a dispatch from a main that HEAD has moved past) still
-          # publishes :v<id>, but must not drag :latest backwards (r2 finding 5). lotek pins the
-          # digest regardless, so :latest is a convenience tag, not a contract.
+          # publishes :v<id>, but must not drag :latest backwards (r2 finding 5). A consumer pins
+          # the digest regardless, so :latest is a convenience tag, not a contract.
           MOVE_LATEST=0
           if [ "${SHA}" = "$(git rev-parse FETCH_HEAD)" ]; then
             MOVE_LATEST=1
@@ -137,7 +136,7 @@ jobs:
             HARU_PACK_VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ steps.ver.outputs.sha }}
 
-      # The thing lotek pins. Record it loudly; a tag can move, this cannot.
+      # The thing a consumer pins. Record it loudly; a tag can move, this cannot.
       - name: Record digest
         run: |
           {
@@ -148,6 +147,6 @@ jobs:
             echo "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
             echo '```'
             echo ""
-            echo "lotek pins the **digest** form (\`@sha256:…\`), never the tag."
+            echo "Consumers pin the **digest** form (\`@sha256:…\`), never the tag."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "DIGEST: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"

@@ -1,5 +1,5 @@
-# haru-pack BUILDER image — the pinned, offline toolchain lotek's dashboard runs as a sidecar
-# to build runner binaries (windows-x86_64 → lotek_runner.exe, linux-x86_64 → ELF). Issue #87.
+# haru-pack BUILDER image — a pinned, offline toolchain a consumer runs as a sidecar to build
+# native binaries (windows-x86_64 → a Windows .exe, linux-x86_64 → a Linux ELF). Issue #87.
 #
 #   docker build -f docker/builder.Dockerfile \
 #       --build-arg HARU_PACK_VERSION=$(python3 -c 'import sys;sys.path.insert(0,"src");\
@@ -16,10 +16,9 @@
 #     (--require-hashes against docker/builder-requirements.txt and
 #     docker/builder-build-requirements.txt), and the package is built --no-build-isolation so
 #     nothing — not even hatchling — is fetched from PyPI unhashed. This image holds a signing
-#     key at run time, so lotek's Plague review asked for the fully hashed closure
-#     (INV-SUPPLY-08).
+#     key at run time, so the review asked for the fully hashed closure (INV-SUPPLY-08).
 #   * It bakes mingw-w64 and sets HARUPACK_CC=system. The native-Linux launcher links system gcc
-#     even when CC=zig (a haru-pack bug found in lotek#2270/#2268); `system` sidesteps it and
+#     even when CC=zig (a haru-pack bug); `system` sidesteps it and
 #     gives a mingw cross-cc for the Windows target. zig is NOT installed — nothing uses it here.
 #   * It SEEDS the per-build uv into a file:// mirror and points HARUPACK_UV_BASE at it, so a
 #     `default`/`thin`-tier build makes NO network fetch (docker run --network none).
@@ -38,7 +37,7 @@ ARG GIT_SHA=unknown
 ARG NIM_FROM=auto
 
 LABEL org.opencontainers.image.title="haru-pack-builder" \
-      org.opencontainers.image.description="Pinned, offline haru-pack toolchain for lotek runner builds (issue #87)" \
+      org.opencontainers.image.description="Pinned, offline haru-pack toolchain for native binary builds (issue #87)" \
       org.opencontainers.image.source="https://github.com/ShyftXero/haru-pack" \
       org.opencontainers.image.version="${HARU_PACK_VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}"
@@ -52,7 +51,7 @@ RUN apt-get update \
       ca-certificates curl git xz-utils build-essential mingw-w64 python3 \
  && rm -rf /var/lib/apt/lists/*
 
-# One place for everything baked, readable+writable by whatever uid lotek runs us as. HOME and
+# One place for everything baked, readable+writable by whatever uid the consumer runs us as. HOME and
 # the XDG dirs live under /opt/haru (the toolchain's home); /in and /out are the bind-mount
 # points; /signing is where a read-only key is mounted.
 ENV HARU_ROOT=/opt/haru \
@@ -130,8 +129,8 @@ raise SystemExit(0 if ensure_nim_deps(find_nim()) else 'nimble deps failed')"; \
            /tmp/builder.env /tmp/acquire-nim.sh \
            /tmp/install-nim-binary.py /tmp/install-nim-source.py
 
-# A build-time smoke as the kind of uid lotek will run us as: a permission mistake in the layer
-# above should surface here, not minutes into lotek's first build. doctor exits nonzero if nim
+# A build-time smoke as the kind of uid a consumer will run us as: a permission mistake in the
+# layer above should surface here, not minutes into the first build. doctor exits nonzero if nim
 # or the host C toolchain is missing (zig is reported "not set up" and that is fine — CC=system).
 USER 65534:65534
 RUN haru version && uv --version && haru doctor \

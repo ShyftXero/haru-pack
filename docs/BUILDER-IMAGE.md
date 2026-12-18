@@ -1,9 +1,9 @@
 # The haru-pack builder image
 
 A pinned, **offline** container that carries haru-pack and its whole build toolchain, so a
-caller can build runner binaries without installing Nim, uv, a C cross-compiler, or haru-pack
-itself. It exists so lotek's dashboard can build `lotek_runner.exe` (and a Linux runner) from a
-sidecar instead of growing its own image with the toolchain (issue #87; lotek#2264 / #2270).
+caller can build native binaries (a Windows `.exe` and a Linux ELF) without installing Nim, uv,
+a C cross-compiler, or haru-pack itself. It exists so an application can build its runner from a
+sidecar instead of growing its own image with the toolchain (issue #87).
 
 - Dockerfile: `docker/builder.Dockerfile`
 - Entrypoint: `docker/builder-entrypoint.py` (installed as `/usr/local/bin/haru-builder`)
@@ -22,8 +22,9 @@ docker run --rm --network none \
     [-v <host-key>:/signing/key:ro] \
     ghcr.io/shyftxero/haru-pack-builder@sha256:<digest> \
     --target <windows-x86_64[,linux-x86_64]> \
+    --script <NAME> [--name <BASENAME>] \
     --mode <unsigned|self-signed> \
-    [--script NAME] [--tier default|thin] [--no-verify]
+    [--script-for <target>=<file>] [--tier default|thin] [--no-verify]
 ```
 
 `--target` is **allow-listed** to `windows-x86_64` and `linux-x86_64` (the only targets this
@@ -42,23 +43,39 @@ summary. A tag is mutable; a digest is the thing you audited.
 | `--tier` | `default` | `default` (uv bundled) or `thin` (nothing bundled). Both build offline. `thick` is **not** offered — it needs a Python mirror this image does not carry. |
 | `--sign-key` | `/signing/key` | Ed25519 key for `--mode self-signed`. Mount it **read-only, mode 0600**, owned by the uid you `--user`. |
 | `--cert-ref` | — | Accepted but unused (`--mode cert-file` is refused). |
-| `--script NAME` | — | Use this input basename for **every** target instead of the default table below. Must be a **bare filename** inside `/in` (no `/`, no `..`, no symlink escape), else exit `2`. |
+| `--script NAME` | `main.py` | Input basename in `/in` for **every** target. A generic default; no consumer-specific names are baked in. Must be a **bare filename** (no `/`, no `..`, no symlink escape), else exit `2`. |
+| `--script-for TARGET=FILE` | — | Override the input for one target, e.g. `--script-for windows-x86_64=win.py`. Repeatable. `TARGET` must be allow-listed and `FILE` a bare filename in `/in`, else exit `2`. |
+| `--name BASENAME` | (input stem) | Output basename (stem) for **every** target; the per-target suffix is appended. Validated as a bare, conservative basename (letters, digits, `.`, `-`, `_`; no `/`, no `..`), else exit `2`. |
 | `--no-verify` | (verify on) | Skip the `haru verify` that follows a self-signed build. |
 | `--in` / `--out` | `/in` / `/out` | Override the bind-mount dirs. |
 
 ### Input → output mapping
 
-The entrypoint picks the input script per target (first that exists in `/in`) and writes a
-fixed output name to `/out`:
+The input script is chosen **by name**, not from a baked-in table: `--script NAME` applies to
+every target, and `--script-for TARGET=FILE` overrides one target. The output is the input
+script's **stem** plus a per-target suffix, written to `/out`:
 
-| target | input script (first found) | output |
+| target | output suffix | example (`--script app.py`) |
 |---|---|---|
-| `windows-x86_64` | `lotek_runner_win.py`, then `lotek_runner.py` | `lotek_runner.exe` |
-| `linux-x86_64` | `lotek_runner_linux.py`, `lotek_runner.py`, `lotek_runner_win.py` | `lotek_runner.linux-x86_64` |
-| `<os>-<arch>` | `lotek_runner_<os>.py`, `lotek_runner.py` | `lotek_runner.<os>-<arch>[.exe]` |
+| `windows-x86_64` | `.exe` | `app.exe` |
+| `linux-x86_64` | `.linux-x86_64` | `app.linux-x86_64` |
 
-So the usual lotek call drops `lotek_runner_win.py` (and optionally a Linux script) in `/in` and
-asks for both targets:
+`--name NAME` overrides the stem for every target, so `--name app` yields `app.exe` and
+`app.linux-x86_64` whatever the input filenames are. That is how a caller gives both targets the
+same base name from two different per-target scripts:
+
+```
+docker run --rm --network none -v ./in:/in:ro -v ./out:/out \
+    ghcr.io/shyftxero/haru-pack-builder@sha256:<digest> \
+    --target windows-x86_64,linux-x86_64 --mode unsigned \
+    --name runner \
+    --script-for windows-x86_64=runner_win.py \
+    --script-for linux-x86_64=runner.py
+# -> /out/runner.exe (from runner_win.py), /out/runner.linux-x86_64 (from runner.py)
+```
+
+The simplest call drops a single `main.py` in `/in` and asks for both targets (output
+`main.exe` and `main.linux-x86_64`):
 
 ```
 docker run --rm --network none -v ./in:/in:ro -v ./out:/out \
@@ -66,16 +83,16 @@ docker run --rm --network none -v ./in:/in:ro -v ./out:/out \
     --target windows-x86_64,linux-x86_64 --mode unsigned
 ```
 
-Outputs are `chmod`ed group/other-readable so lotek can collect them whatever uid the build ran
-as. The image runs fine under `docker run --user <uid>` — `HOME`, the uv cache and `/out` are all
-world-writable.
+Outputs are `chmod`ed group/other-readable so the caller can collect them whatever uid the build
+ran as. The image runs fine under `docker run --user <uid>` — `HOME`, the uv cache and `/out` are
+all world-writable.
 
 ### Exit codes
 
 | code | meaning |
 |---|---|
 | `0` | every requested target built (and, for self-signed, `haru verify` passed) |
-| `2` | usage / configuration error: `--target` not in the allow-list, `--script` not a bare filename inside `/in`, no input script in `/in`, `--mode self-signed` with no readable 0600 key, `--mode cert-file` (always), or a bad `--tier` |
+| `2` | usage / configuration error: `--target` not in the allow-list, `--script` / `--script-for` / `--name` not a bare safe basename, no input script in `/in`, `--mode self-signed` with no readable 0600 key, `--mode cert-file` (always), or a bad `--tier` |
 | `1` | a `haru build` or `haru verify` failed for a target (its stderr is shown) |
 
 With multiple targets, the aggregate exit is the worst one, and a config error (`2`) always
@@ -103,8 +120,8 @@ Python interpreter, whose download is **not** seeded here — build thick images
 
 ## Supply-chain posture
 
-What this image hashes, and — just as important — what it does **not**. lotek's reviewers audit
-the image against this list, so it is kept honest rather than flattering.
+What this image hashes, and — just as important — what it does **not**. Reviewers audit the image
+against this list, so it is kept honest rather than flattering.
 
 **Hash-verified (a tampered artifact fails the build):**
 
@@ -148,17 +165,17 @@ and `.revision` (the commit) as OCI labels, and bakes the build id as the frozen
 
 The image sets `HARUPACK_CC=system` and bakes `build-essential` (native Linux cc) and
 `mingw-w64` (`x86_64-w64-mingw32-gcc`, the Windows cross cc). This is deliberate: haru-pack's
-default `zig` provider has a bug found in lotek#2270 — the **native** Linux launcher links the
-system gcc even when the C compiler is set to zig, so a zig build is not actually self-contained
-there. Using `system` sidesteps it and matches the proven Windows cross-build path (lotek#2268:
-system mingw works). zig is therefore not installed in this image at all.
+default `zig` provider has a bug — the **native** Linux launcher links the system gcc even when
+the C compiler is set to zig, so a zig build is not actually self-contained there. Using `system`
+sidesteps it and matches the proven Windows cross-build path (system mingw works). zig is
+therefore not installed in this image at all.
 
 > Size: the published image is **~3.08 GB** (amd64; measured on PR #88). The `mingw-w64`
 > metapackage is the bulk of it — it pulls both i686 and x86_64 and both the win32 and posix
 > threading variants, where only `x86_64-w64-mingw32-gcc` is used. Narrowing the apt install to
 > `gcc-mingw-w64-x86-64` would cut a few hundred MB. The size is **left as-is on purpose** for
-> this release (Eli has not asked to slim it); the slimming is a documented follow-up, not a
-> blocker — lotek pins the digest and pulls once.
+> this release; the slimming is a documented follow-up, not a blocker — a consumer pins the
+> digest and pulls once.
 
 ## Signing
 
@@ -187,11 +204,11 @@ fingerprint out of band.
 
 **`--mode cert-file` is refused (exit `2`).** This image cannot perform Windows Authenticode
 signing — haru does not hold an Authenticode key — so a cert-file run would write an **unsigned**
-PE while the build still succeeded. Rather than recreate lotek's past "UI says signed, build is
-unsigned" split at this seam, the entrypoint fails fast with a clear message. **For lotek:**
-unsigned is the default and is fine; an operator who asks for `cert-file` gets a hard error, not a
-fake signature. If you need Authenticode, build `--mode unsigned` and sign `/out/lotek_runner.exe`
-yourself afterwards (see `docs/SIGNING.md`) — and do not label it signed until you have.
+PE while the build still succeeded. Rather than produce a "thinks it is signed, build is unsigned"
+split at this seam, the entrypoint fails fast with a clear message. Unsigned is the default and is
+fine; an operator who asks for `cert-file` gets a hard error, not a fake signature. If you need
+Authenticode, build `--mode unsigned` and sign the output PE yourself afterwards (see
+`docs/SIGNING.md`) — and do not label it signed until you have.
 
 ## Releasing
 
@@ -212,8 +229,8 @@ Release order for a given `<build-id>` (`YYYYMMDDHHMMSS`, from the HEAD commit):
    one `<build-id>` meaning one audited state, not a build dependency.
 3. **Record the digest.** `builder-image.yml`'s run summary prints the pushed
    `ghcr.io/shyftxero/haru-pack-builder@sha256:<digest>`. Copy that `@sha256:` digest into the
-   release notes (and hand it to lotek). lotek pins the **digest**, never the tag — a tag is
-   mutable, the digest is the thing that was audited.
+   release notes (and hand it to the consumer). A consumer pins the **digest**, never the tag — a
+   tag is mutable, the digest is the thing that was audited.
 
 ```
 git tag -a v<build-id>        -m "haru-pack <build-id>"          # or: scripts/cut-release.sh
@@ -226,7 +243,7 @@ git push origin builder-v<build-id>                               # -> GHCR (bui
 The image is ~3.08 GB (see the size note above); record it alongside the digest so pinners know
 what they are pulling.
 
-## Consumer note (lotek)
+## Consumer note
 
 Pin the image by digest:
 
@@ -235,5 +252,6 @@ ghcr.io/shyftxero/haru-pack-builder@sha256:<digest-from-the-release-notes>
 ```
 
 Run it over the host docker socket with `--network none`, a read-only `/in`, a writable `/out`,
-and (for signing) a read-only 0600 key at `/signing/key`. Collect `lotek_runner.exe` and
-`lotek_runner.linux-x86_64` from `/out`.
+and (for signing) a read-only 0600 key at `/signing/key`. Pass `--script`/`--script-for` for your
+inputs and `--name` for the output base name; collect the resulting `<name>.exe` and
+`<name>.linux-x86_64` from `/out`.

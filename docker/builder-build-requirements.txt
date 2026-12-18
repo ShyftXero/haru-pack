@@ -3,11 +3,11 @@
 # WHY THIS EXISTS: the Dockerfile builds haru-pack from source INSIDE the image. With build
 # isolation on, pip/uv would fetch the backend (hatchling + packaging + pathspec + pluggy +
 # tomlkit + trove-classifiers) from PyPI unpinned and unverified, then run it to produce the
-# wheel this image installs — the wheel that ends up holding lotek's signing key at run time. A
+# wheel this image installs — the wheel that ends up holding the consumer's signing key at run time. A
 # compromised or typosquatted hatchling release would sit inside the trusted boundary. So the
 # backend is installed WITH HASHES here, exactly like the runtime closure (INV-SUPPLY-08), and
 # the package is then built `--no-build-isolation --no-deps` against this already-present,
-# already-verified backend. lotek's Plague review (PR #88) flagged this gap.
+# already-verified backend. The review (PR #88) flagged this gap.
 #
 # Regenerate after a `[build-system] requires` bump in pyproject.toml with:
 #
