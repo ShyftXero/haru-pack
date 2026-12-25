@@ -40,7 +40,7 @@ jobs:
 
       - name: enable arm64 emulation
         # Remove this, and switch runs-on to ubuntu-24.04-arm, once the repo is public.
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
 
