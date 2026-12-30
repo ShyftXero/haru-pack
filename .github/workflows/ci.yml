@@ -35,7 +35,7 @@ jobs:
             toolchain: false     # pure-Python floor check; launcher tests skip, by design
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
       - run: uv python install ${{ matrix.python-version }}
       - run: uv venv --python ${{ matrix.python-version }}
       # `--group dev` so the environment the tests run in is the one declared in
