@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: the escape hatch fails closed when there is nothing to fetch
         # `NIM_FROM=binary` must FAIL rather than quietly compiling for an hour. There is no
