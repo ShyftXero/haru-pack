@@ -28,7 +28,7 @@
 # architectures end up on the same Nim version on purpose, so an arm64 result and an amd64
 # result are comparable rather than merely both green.
 
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # curl + ca-certificates: choosenim and zig are fetched over TLS.
 # xz-utils: the launcher's payload compression and zig's tarballs.
