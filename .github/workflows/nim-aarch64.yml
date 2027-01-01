@@ -106,7 +106,7 @@ jobs:
           echo "Pin this in src/haru_pack/pins.toml as kind=nim variant=binary," \
                "platform=linux-aarch64, with provenance = this workflow run URL."
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nim-${{ steps.pin.outputs.version }}-linux-aarch64
           path: out/*.tar.xz
